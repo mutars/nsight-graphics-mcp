@@ -48,6 +48,28 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
 from .config import Settings, get_settings, host_bin_dir
 
+# The dynamically-built descriptors below fault the protobuf C/upb backend when
+# traversing large replies (see the note in this package's __init__). __init__
+# sets PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python before protobuf imports; if
+# that ordering was defeated (e.g. protobuf imported earlier by another package)
+# the C backend is active and large BinaryReplay replies can segfault. Surface it.
+try:
+    from google.protobuf.internal import api_implementation as _api_impl
+
+    if _api_impl.Type() != "python":
+        import warnings as _warnings
+
+        _warnings.warn(
+            "protobuf backend is '%s', not 'python'. BinaryReplay replies built "
+            "from dynamic descriptors can fault this backend; set "
+            "PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python before importing "
+            "nsight_graphics_mcp." % _api_impl.Type(),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+except Exception:  # pragma: no cover - diagnostics only
+    pass
+
 
 _FILENAME_RE = re.compile(
     rb"\x0a(?P<len>[\x01-\x7f])(?P<name>[\x20-\x7e]{1,128}\.proto)"

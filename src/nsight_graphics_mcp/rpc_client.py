@@ -97,10 +97,32 @@ CATEGORY_BINARY_REPLAY = CATEGORY_PYLON_BINARY_REPLAY
 CATEGORY_WARPVIZ = 1  # WarpViz.proto has a separate category namespace too.
 
 
+# ---------------------------------------------------------------------------
+# Feature routing — CONFIRMED LIVE (2026-07-13) against ngfx-rpc.exe 2026.1.0.
+# ---------------------------------------------------------------------------
+#
+# The top-level *feature* is selected by the transport **channelId** byte
+# (``transport_header[2]``), NOT by any wire-header field. ngfx-rpc's reject
+# function ``sub_1409ACC50`` enumerates the feature ids; the dispatcher
+# ``sub_1409AD590`` indexes ``featureTable[channelId]`` and routes to a
+# ``NV::TPS::Feature<N>``. The wire-header ``category`` byte is the *sub*-category
+# within that feature (BinaryReplay == 1), and ``method`` is the method id.
+#
+#   channel 0  -> Feature 0 (Invalid)  -> rejected (cat=0 method=0 slot=11)
+#   channel 20 -> Feature 20 (PylonReplay) -> BinaryReplay / FrameDebugger
+#   channel 2  -> Feature 2  (System)   channel 3 -> Feature 3 (FrameDebugger)
+#
+# The old default of channel 0 is exactly why every BinaryReplay probe was
+# rejected. Send BinaryReplay traffic on channel FEATURE_PYLON_REPLAY.
+FEATURE_INVALID = 0
+FEATURE_SYSTEM = 2
+FEATURE_FRAME_DEBUGGER = 3
+FEATURE_PYLON_REPLAY = 20  # <- transport channel for BinaryReplay methods
+
 # Channel IDs. ``read_header__sub_1409A3D40`` prints the channel as ``%u`` of
-# a single byte at offset +46 (i.e. ``transport_header[2]``). Most traffic
-# uses channel 0.
-DEFAULT_CHANNEL = 0
+# a single byte at offset +46 (i.e. ``transport_header[2]``). Kept for the
+# transport layer; BinaryReplay clients use FEATURE_PYLON_REPLAY.
+DEFAULT_CHANNEL = FEATURE_PYLON_REPLAY
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +132,27 @@ DEFAULT_CHANNEL = 0
 
 class RpcProtocolError(Exception):
     """Raised on any wire-format violation."""
+
+
+class RpcServerException(Exception):
+    """Raised when the replayer sends a ``MethodServerExceptionNotification``
+    (BinaryReplay method 89) in place of a reply — i.e. the server hit an
+    exception (often a native fault) handling the request."""
+
+    def __init__(self, message: str, *, detail: dict | None = None) -> None:
+        super().__init__(message)
+        self.detail = detail or {}
+
+    @classmethod
+    def from_body(cls, registry: "proto_descriptors.SchemaRegistry", body: bytes) -> "RpcServerException":
+        try:
+            msg = registry.message_class("NV.Pylon.Replay.PbReplayException").FromString(body)
+            detail = MessageToDict(msg, preserving_proto_field_name=True)
+            text = detail.get("message") or detail.get("Message") or str(detail) or "server exception"
+        except Exception:
+            detail = {"raw_hex": body[:120].hex()}
+            text = "server exception (undecodable)"
+        return cls(f"replayer server exception: {text}", detail=detail)
 
 
 @dataclass
@@ -393,8 +436,11 @@ class RpcMessageHeader:
     ticket_id: int = 0
     sertype: int = 0
     request_id: int = 0       # the conditional u64 at wire [8..16]
-    seq: int = 0              # the u32 at wire [16..20] — purpose unknown
-    slot: int = 0             # the u8 at wire [22] — purpose unknown
+    seq: int = 0              # wire [16..20] = **protobuf body length** (BE u32).
+                              # Set automatically by RpcMessage.pack(); the name
+                              # is historical (was mislabeled "seq"). MUST equal
+                              # len(body) or the server parses 0 bytes.
+    slot: int = 0             # the u8 at wire [22] — routing slot (keep 0)
 
     def pack(self) -> bytes:
         """Emit the 24-byte wire encoding (NOT the 60-byte in-mem struct)."""
@@ -436,6 +482,14 @@ class RpcMessage:
     body: bytes  # serialized protobuf bytes
 
     def pack(self) -> bytes:
+        # CONFIRMED LIVE: wire-header bytes [16..20] carry the **protobuf body
+        # length**, not a sequence number. The server sizes its
+        # ``google::protobuf::io::ArrayInputStream`` from this value
+        # (``sub_140119550`` reads it, ``sub_140085040`` parses that many bytes).
+        # Leaving it 0 (the old behaviour) made the server parse an EMPTY body,
+        # so every request arrived with default/empty fields. The ``seq`` field
+        # is repurposed here as that length.
+        self.header.seq = len(self.body)
         return self.header.pack() + self.body
 
     @classmethod
@@ -474,11 +528,26 @@ class RpcClient:
 
     # ---- generic call --------------------------------------------------
 
+    #: Server -> client notification methods that precede/accompany the real
+    #: reply and must be skipped when waiting for it. CONFIRMED LIVE: Launch and
+    #: Metadata stream ``MethodUserMessageNotification`` (26) progress lines, and
+    #: replay control emits ``MethodStopReplayNotification`` (7).
+    NOTIFICATION_METHODS = frozenset({7, 26, 69, 82, 102})
+
+    #: BinaryReplay ``MethodServerExceptionNotification`` — the server sends this
+    #: (instead of the expected reply) when it hits an exception/native fault.
+    SERVER_EXCEPTION_METHOD = 89
+
     def call_raw(self, *, category: int, method: int, body: bytes,
                  ticket_id: int | None = None,
                  expect_reply: bool = True,
-                 timeout: float | None = None) -> RpcMessage | None:
-        """Send one request and (optionally) return one reply."""
+                 timeout: float | None = None,
+                 notifications: list[bytes] | None = None) -> RpcMessage | None:
+        """Send one request and (optionally) return one reply.
+
+        Server progress notifications (see :attr:`NOTIFICATION_METHODS`) are
+        skipped; pass ``notifications`` to collect their raw bodies instead.
+        """
         ticket = ticket_id if ticket_id is not None else self._alloc_ticket()
         hdr = RpcMessageHeader(category=category, method=method, ticket_id=ticket)
         msg = RpcMessage(header=hdr, body=body)
@@ -488,9 +557,16 @@ class RpcClient:
         self.transport.send_frame(frame)
         if not expect_reply:
             return None
-        reply_frame = self.transport.recv_frame()
-        reply_msg = RpcMessage.unpack(reply_frame.body)
-        return reply_msg
+        while True:
+            reply_frame = self.transport.recv_frame()
+            reply_msg = RpcMessage.unpack(reply_frame.body)
+            if reply_msg.header.method == self.SERVER_EXCEPTION_METHOD:
+                raise RpcServerException.from_body(self.registry, reply_msg.body)
+            if reply_msg.header.method in self.NOTIFICATION_METHODS:
+                if notifications is not None:
+                    notifications.append(reply_msg.body)
+                continue
+            return reply_msg
 
     def call(self, *, category: int, method: int, request_proto: Any,
              reply_fqn: str, ticket_id: int | None = None,
@@ -530,17 +606,48 @@ class RpcClient:
     # IDs come from PylonUi.proto::BinaryReplayMethod
     METHOD_LAUNCH = 1
     METHOD_METADATA = 8
+    METHOD_OBJECT_ENUMERATION = 10
     METHOD_EVENT_INFO = 14
     METHOD_EVENT_DETAILS = 16
+    METHOD_CURRENT_TARGET_DETAILS = 20
+    METHOD_ENUMERATE_IMAGE_SUBRESOURCES = 22
+    METHOD_THUMBNAIL = 24
     METHOD_API_INSPECTOR_STATE = 33
     METHOD_IMAGE_SUBRESOURCE_DATA = 39
+    METHOD_METADATA_SCREENSHOT = 43
     METHOD_RESOURCE_ACCESS_HISTORY = 53
     METHOD_RESOURCE_INFO = 59
     METHOD_DESCRIPTOR_STATE = 63
     METHOD_ROOT_PARAMETERS = 67
     METHOD_PIXEL_HISTORY = 70
 
-    def launch_capture(self, capture_path: Path, **kwargs: Any) -> Any:
+    def launch_capture(
+        self,
+        capture_path: Path,
+        *,
+        online: bool = True,
+        frame_debugger: bool = True,
+        show_window: bool = False,
+        collect_sass: bool = False,
+        disable_resource_access_collection: bool = False,
+        timeout: float = 180.0,
+        **kwargs: Any,
+    ) -> Any:
+        """Load a capture into the replayer.
+
+        CONFIRMED LIVE (2026-07-13): mid-frame resource *pixel readback*
+        (``ImageSubresourceData``/``Thumbnail``) only works when the capture is
+        launched with ``online=True`` **and** the ``frameDebuggerLaunchOptions``
+        submessage present. With ``online=False``/no options the replayer runs
+        offline: every mid-frame resource then reports ``Unavailable`` and raw
+        readback crashes the replayer. The proto carries a dedicated
+        ``_force_nonzero`` field on the options message precisely so an
+        otherwise-empty options block still serialises (== "present on the
+        wire"), which is how the server selects frame-debugger mode.
+
+        Pass ``online=False, frame_debugger=False`` for a lightweight
+        metadata-only launch (faster; no live GPU resources).
+        """
         req_cls = self.registry.message_class("NV.Pylon.Replay.PbLaunchRequest")
         req = req_cls()
         # PbLaunchRequest has many fields — only set the ones we know are
@@ -550,6 +657,21 @@ class RpcClient:
             req.captureFilePath = str(capture_path)
         if hasattr(req, "capturePath"):
             req.capturePath = str(capture_path)
+        if hasattr(req, "online"):
+            req.online = bool(online)
+        if hasattr(req, "showWindow"):
+            req.showWindow = bool(show_window)
+        if frame_debugger and hasattr(req, "frameDebuggerLaunchOptions"):
+            fd = self.registry.message_class(
+                "NV.Pylon.Replay.PbFrameDebuggerLaunchOptions"
+            )()
+            if hasattr(fd, "collectSass"):
+                fd.collectSass = bool(collect_sass)
+            if hasattr(fd, "disableResourceAccessCollection"):
+                fd.disableResourceAccessCollection = bool(disable_resource_access_collection)
+            if hasattr(fd, "_force_nonzero"):
+                fd._force_nonzero = 1  # force the (possibly empty) block to be sent
+            req.frameDebuggerLaunchOptions.CopyFrom(fd)
         for k, v in kwargs.items():
             setattr(req, k, v)
         return self.call(
@@ -557,8 +679,72 @@ class RpcClient:
             method=self.METHOD_LAUNCH,
             request_proto=req,
             reply_fqn="NV.Pylon.Replay.PbLaunchReply",
-            timeout=30.0,
+            timeout=timeout,
         )
+
+    # ---- extraction convenience wrappers (all confirmed live) ---------
+
+    def metadata(self, capture_path: Path | str | None = None, *, timeout: float = 30.0) -> Any:
+        req = self.registry.message_class("NV.Pylon.Replay.PbMetadataRequest")()
+        if capture_path is not None and hasattr(req, "captureFilePath"):
+            req.captureFilePath = str(capture_path)
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_METADATA,
+                         request_proto=req, reply_fqn="NV.Pylon.Replay.PbMetadataReply",
+                         timeout=timeout)
+
+    def object_enumeration(self, *, timeout: float = 60.0) -> Any:
+        req = self.registry.message_class("NV.Pylon.Replay.PbEnumerateResourcesRequest")()
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_OBJECT_ENUMERATION,
+                         request_proto=req, reply_fqn="NV.Pylon.Replay.PbEnumerateResourcesReply",
+                         timeout=timeout)
+
+    def current_target_details(self, *, timeout: float = 30.0) -> Any:
+        req = self.registry.message_class("NV.Pylon.Replay.PbCurrentTargetDetailsRequest")()
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_CURRENT_TARGET_DETAILS,
+                         request_proto=req, reply_fqn="NV.Pylon.Replay.PbCurrentTargetDetailsReply",
+                         timeout=timeout)
+
+    def enumerate_image_subresources(self, *, accessor: int, misc: int = 0, timeout: float = 30.0) -> Any:
+        req = self.registry.message_class("NV.Pylon.Replay.PbEnumerateImageSubresourcesRequest")()
+        req.Object.CopyFrom(_api_data_handle(self.registry, accessor=accessor, misc=misc))
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_ENUMERATE_IMAGE_SUBRESOURCES,
+                         request_proto=req, reply_fqn="NV.Pylon.Replay.PbEnumerateImageSubresourcesReply",
+                         timeout=timeout)
+
+    def metadata_screenshot(self, capture_path: Path | str, *, width: int = 0, height: int = 0,
+                            timeout: float = 30.0) -> Any:
+        req = self.registry.message_class("NV.Pylon.Replay.PbMetadataScreenshotRequest")()
+        if hasattr(req, "captureFilePath"):
+            req.captureFilePath = str(capture_path)
+        if width and height and hasattr(req, "maxScreenshotExtent"):
+            req.maxScreenshotExtent.CopyFrom(
+                self.registry.message_class("NV.PbExtent2D")(width=int(width), height=int(height)))
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_METADATA_SCREENSHOT,
+                         request_proto=req, reply_fqn="NV.Pylon.Replay.PbMetadataScreenshotReply",
+                         timeout=timeout)
+
+    def thumbnail(self, *, image_view: Any, event_index: int, aspect: int = 1,
+                  mip_level: int = 0, array_layer: int = 0, slice_index: int = 0,
+                  max_extent: int = 512, data_format: int = 0, timeout: float = 90.0) -> Any:
+        """Server-decoded/tone-mapped preview of an image subresource at an event.
+
+        ``image_view`` is a ``NV.PbImageView`` (e.g. from ``CurrentTargetDetails``).
+        Returns ``PbThumbnailReply`` (``DataFormat`` 0 == R8G8B8A8). NOTE: large
+        ``max_extent`` (~>=960) crashes this replayer build — keep previews small.
+        """
+        req = self.registry.message_class("NV.Pylon.Replay.PbThumbnailRequest")()
+        req.ImageView.CopyFrom(image_view)
+        req.Subresource.CopyFrom(_image_subresource(self.registry, aspect=aspect, mip_level=mip_level,
+                                                     array_layer=array_layer, slice_index=slice_index))
+        req.EventIndex = int(event_index)
+        if hasattr(req, "MaxThumbnailExtent"):
+            req.MaxThumbnailExtent.CopyFrom(
+                self.registry.message_class("NV.PbExtent2D")(width=int(max_extent), height=int(max_extent)))
+        if hasattr(req, "DataFormat"):
+            req.DataFormat = int(data_format)
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_THUMBNAIL,
+                         request_proto=req, reply_fqn="NV.Pylon.Replay.PbThumbnailReply",
+                         timeout=timeout)
 
     def event_details(self, event_index: int, *, timeout: float = 10.0) -> Any:
         req_cls = self.registry.message_class("NV.Pylon.Replay.PbEventDetailsRequest")

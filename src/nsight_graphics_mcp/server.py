@@ -1432,9 +1432,11 @@ async def ngfx_rpc_protocol_info() -> dict[str, Any]:
     their own clients. The full derivation lives in
     ``docs/RPC_PROTOCOL.md`` (in this repo).
 
-    The transport-layer 8-byte framing and the 24-byte per-message
-    ``MessageHeader`` wire layout are decoded. The remaining live gap is
-    BinaryReplay's private namespace/session/slot binding.
+    The transport-layer 8-byte framing, the 24-byte per-message ``MessageHeader``
+    wire layout, and the three-level routing (feature channelId → sub-category →
+    method) are decoded and confirmed live. There is no private session/slot
+    binding; mid-frame pixel readback requires only an online/frame-debugger
+    launch.
     """
     from . import rpc_client as rc
 
@@ -1473,13 +1475,17 @@ async def ngfx_rpc_protocol_info() -> dict[str, Any]:
                 "Connection": rc.CATEGORY_CONNECTION,
                 "LocalDiscovery": rc.CATEGORY_LOCAL_DISCOVERY,
             },
-            "pylon_replay_category_id_pins": {
-                "source": "ngfx-rpc.exe::PylonUi.proto",
-                "BinaryReplay": rc.CATEGORY_BINARY_REPLAY,
-                "remaining_gap": (
-                    "BinaryReplay's numeric category is pinned in the Pylon namespace. "
-                    "The live UI still performs a private namespace/session/slot binding "
-                    "before these requests are accepted."
+            "pylon_replay_feature_routing": {
+                "source": "ngfx-rpc.exe (confirmed live 2026-07-13)",
+                "feature_channel": rc.FEATURE_PYLON_REPLAY,
+                "wire_subcategory_BinaryReplay": rc.CATEGORY_BINARY_REPLAY,
+                "model": (
+                    "The top-level Feature is selected by the transport channelId byte "
+                    "(=20 PylonReplay), NOT any wire-header field; the wire 'category' byte "
+                    "is the sub-category (BinaryReplay=1) and the next byte is the method. "
+                    "There is NO private session/slot binding — routing works on the first "
+                    "frame. For mid-frame resource pixel readback, load the capture with "
+                    "PbLaunchRequest.online=True and frameDebuggerLaunchOptions present."
                 ),
             },
             "method_enums_in_proto": method_enums,
@@ -1682,8 +1688,9 @@ async def ngfx_frame_debugger_rpc_schema() -> dict[str, Any]:
             "ok": True,
             "category": {
                 "name": "BinaryReplay",
-                "id": rpc_client.CATEGORY_BINARY_REPLAY,
-                "confidence": "pinned by ngfx-rpc.exe PylonUi.proto; live namespace/session binding still private",
+                "feature_channel": rpc_client.FEATURE_PYLON_REPLAY,
+                "wire_subcategory": rpc_client.CATEGORY_BINARY_REPLAY,
+                "confidence": "confirmed live: feature=channelId 20, sub-category=1; no private session binding",
             },
             "methods": {
                 "pixel_history": {
@@ -2116,6 +2123,177 @@ async def ngfx_rpc_call_binary_replay(
             request_body_hex=request_body_hex,
             timeout_sec=timeout_sec,
         )
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_open_capture(
+    capture: str,
+    online: bool = True,
+    frame_debugger: bool = True,
+    transport: str = "TCP",
+    timeout_sec: float = 200.0,
+) -> dict[str, Any]:
+    """One-shot: start ``ngfx-rpc.exe``, connect, and load ``capture`` — returns a
+    session ``handle`` for the other ``ngfx_rpc_*`` extraction/export tools.
+
+    Loads in ``online`` + ``frame_debugger`` mode by default, which is REQUIRED
+    for mid-frame resource pixel readback (``ngfx_rpc_export_render_target`` /
+    ``ngfx_rpc_export_image_subresource``). The spawned server is owned by the
+    session and shut down by ``ngfx_rpc_close_capture_session``. Pass
+    ``online=False, frame_debugger=False`` for a fast metadata-only load.
+    """
+    try:
+        exe = get_settings().require_tool("ngfx_rpc")
+    except Exception as exc:
+        return {"ok": False, "error": f"ngfx-rpc.exe not found: {exc}"}
+    try:
+        return frame_debugger_rpc_mod.start_and_open(
+            rpc_exe=str(exe), capture_path=capture, launch=True,
+            online=online, frame_debugger=frame_debugger,
+            transport=transport, timeout_sec=timeout_sec,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_metadata(handle: str, capture: str | None = None,
+                            timeout_sec: float = 30.0) -> dict[str, Any]:
+    """BinaryReplay Metadata(8) — process/GPU/API/frame for the loaded capture."""
+    try:
+        return frame_debugger_rpc_mod.metadata(handle, capture, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_object_enumeration(handle: str, include_groups: bool = True,
+                                      timeout_sec: float = 60.0) -> dict[str, Any]:
+    """BinaryReplay ObjectEnumeration(10) — count of every replayed API object,
+    grouped by (type, api)."""
+    try:
+        return frame_debugger_rpc_mod.object_enumeration(
+            handle, include_groups=include_groups, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_current_targets(handle: str, max_events: int = 120,
+                                   timeout_sec: float = 30.0) -> dict[str, Any]:
+    """BinaryReplay CurrentTargetDetails(20) — the index of exportable render
+    targets: per draw event, the bound color/depth image handles.
+
+    Use a returned ``event_index`` + ``color0``/``depth`` with
+    ``ngfx_rpc_export_render_target``. ``max_events`` caps the ``draws`` list
+    (default 120 to fit the response; ``last_draws`` still shows the final
+    passes, e.g. the present); pass ``max_events=0`` for every draw (may be
+    saved to a file if large). ``draw_event_count`` is always the true total."""
+    try:
+        return frame_debugger_rpc_mod.current_target_details(
+            handle, max_events=max_events, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_resource_info(handle: str, accessor: int, misc: int = 0,
+                                 timeout_sec: float = 30.0) -> dict[str, Any]:
+    """BinaryReplay ResourceInfo(59) — name/type/dimensions/format for one API
+    handle (accessor/misc, e.g. from ngfx_rpc_current_targets)."""
+    try:
+        return frame_debugger_rpc_mod.resource_info(
+            handle, accessor=accessor, misc=misc, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_enumerate_image_subresources(handle: str, accessor: int, misc: int = 0,
+                                                timeout_sec: float = 30.0) -> dict[str, Any]:
+    """BinaryReplay EnumerateImageSubresources(22) — valid subresources + extents
+    of an image AT THE CURRENT replay position. Reports ``Unavailable`` for a
+    mid-frame target unless positioned; prefer ngfx_rpc_export_image_subresource
+    (method 39, which self-positions) for a mid-frame read."""
+    try:
+        return frame_debugger_rpc_mod.enumerate_image_subresources(
+            handle, accessor=accessor, misc=misc, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_metadata_screenshot(handle: str, capture: str, out_path: str,
+                                       width: int = 0, height: int = 0,
+                                       timeout_sec: float = 30.0) -> dict[str, Any]:
+    """BinaryReplay MetadataScreenshot(43) — write the capture's embedded
+    final-frame screenshot PNG to ``out_path``."""
+    try:
+        return frame_debugger_rpc_mod.metadata_screenshot(
+            handle, capture_path=capture, out_path=out_path,
+            width=width, height=height, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_export_render_target(
+    handle: str,
+    event_index: int,
+    out_dir: str,
+    attachment: str = "color0",
+    preview: bool = True,
+    preview_max: int = 384,
+    save_raw: bool = True,
+    timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Export a bound render target at ``event_index`` — the mid-frame resource
+    export that was previously blocked.
+
+    Resolves the draw's bound targets (CurrentTargetDetails), selects
+    ``attachment`` (``color0``/``color1``/``depth``/``present0``/``clear0`` …),
+    reads the raw native-format pixels via ImageSubresourceData(39) to
+    ``<out_dir>/rt_ev<N>_<attachment>.bin`` and (by default) writes a
+    server-tone-mapped preview PNG. Returns the format id/name, extent, and file
+    paths. Requires a session loaded with ``online``+``frame_debugger`` (the
+    default for ``ngfx_rpc_open_capture``)."""
+    try:
+        return frame_debugger_rpc_mod.export_render_target(
+            handle, event_index=event_index, out_dir=out_dir, attachment=attachment,
+            preview=preview, preview_max=preview_max, save_raw=save_raw, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_export_image_subresource(
+    handle: str,
+    event_index: int,
+    accessor: int,
+    misc: int = 0,
+    out_dir: str = "",
+    aspect: int = 1,
+    mip_level: int = 0,
+    array_layer: int = 0,
+    slice_index: int = 0,
+    save_raw: bool = True,
+    decode_png: bool = False,
+    timeout_sec: float = 180.0,
+) -> dict[str, Any]:
+    """Low-level raw pixel readback of one image subresource (by explicit
+    ``accessor``/``misc`` handle) at ``event_index`` via ImageSubresourceData(39).
+
+    Self-positions the replay to ``event_index``; writes ``<out_dir>/<name>.bin``
+    plus format/extent metadata. ``decode_png=True`` also writes a PNG when the
+    native format is known (e.g. 149 = R10G10B10A2)."""
+    try:
+        return frame_debugger_rpc_mod.export_image_subresource(
+            handle, event_index=event_index, accessor=accessor, misc=misc,
+            out_dir=out_dir or None, aspect=aspect, mip_level=mip_level,
+            array_layer=array_layer, slice_index=slice_index,
+            save_raw=save_raw, decode_png=decode_png, timeout_sec=timeout_sec)
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

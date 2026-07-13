@@ -552,8 +552,12 @@ def capture_open_sequence_report(
                 "slot": 11,
                 "body_size_bytes": 0,
                 "interpretation": (
-                    "pre-session reject; every sweep frame replied with this "
-                    "until the AttachMessage handshake is reproduced"
+                    "CONFIRMED: 'feature not found' reject (slot=11 is a hardcoded "
+                    "marker in the not-found path), caused by sending on the wrong "
+                    "transport channelId — NOT a missing session/handshake. Send "
+                    "BinaryReplay on channelId 20 (FEATURE_PYLON_REPLAY); wire "
+                    "category byte 1 = BinaryReplay sub-category. No AttachMessage "
+                    "handshake is required."
                 ),
             },
         },
@@ -592,10 +596,11 @@ def capture_open_sequence_report(
                 "method": 1,
                 "method_name": "MethodHandshakeBegin",
                 "evidence": (
-                    "PbHandshakeBeginMessage(id=1) verified to round-trip "
-                    "at the transport level. Reply is still slot=11 today."
+                    "SUPERSEDED: no handshake is needed. slot=11 was the "
+                    "wrong-channel reject, not a session gate. BinaryReplay "
+                    "routes on the first frame when sent on channelId 20."
                 ),
-                "evidence_label": "inferred",
+                "evidence_label": "superseded",
             },
             {
                 "step": 4,
