@@ -5,12 +5,13 @@ Reverse-engineered from the ngfx-rpc.exe binary (NVIDIA Nsight Graphics
 
 Status
 ------
-The transport-level **8-byte frame header**, the **24-byte MessageHeader**
-wire encoding, and the **dispatch model** (``(category u32, method u32)``)
-are reverse-engineered. The remaining live gap for FrameDebugger automation
-is the private BinaryReplay namespace/session/slot binding the UI performs
-before replay requests are accepted. This module therefore exposes two
-layers:
+The protocol is solved and driven live: the transport-level **8-byte frame
+header**, the **24-byte MessageHeader** wire encoding, and the **three-level
+routing** (transport ``channelId`` = Feature, header byte 20 = category,
+byte 21 = method) are all confirmed against ``ngfx-rpc.exe``. There is **no**
+session or slot handshake — BinaryReplay works on the first frame of a fresh
+connection, provided it is sent on channel :data:`FEATURE_PYLON_REPLAY`.
+This module exposes two layers:
 
 * :class:`RpcTransport` — handles the 8-byte transport framing. Sends/
   receives ``(channelId, payload_bytes)`` tuples. **This layer is robust.**
@@ -80,9 +81,8 @@ FRAME_HEADER_SIZE = 8
 #
 # System categories are pinned by the embedded ``SystemCategories.proto`` in
 # ngfx-rpc.exe. Pylon replay uses its own category namespace from
-# ``PylonUi.proto``: ``CategoryBinaryReplay == 1``. The remaining live work is
-# not the numeric BinaryReplay category, but the private namespace/session/slot
-# setup the UI performs before BinaryReplay requests are accepted.
+# ``PylonUi.proto``: ``CategoryBinaryReplay == 1``. Which namespace applies is
+# decided one level up, by the transport channelId — see Feature routing below.
 
 CATEGORY_DIAGNOSTICS = 1
 CATEGORY_SYSTEM_INFO = 2
@@ -607,6 +607,7 @@ class RpcClient:
     METHOD_LAUNCH = 1
     METHOD_METADATA = 8
     METHOD_OBJECT_ENUMERATION = 10
+    METHOD_RESOURCE_PROPERTIES = 12
     METHOD_EVENT_INFO = 14
     METHOD_EVENT_DETAILS = 16
     METHOD_CURRENT_TARGET_DETAILS = 20
@@ -697,6 +698,35 @@ class RpcClient:
         return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_OBJECT_ENUMERATION,
                          request_proto=req, reply_fqn="NV.Pylon.Replay.PbEnumerateResourcesReply",
                          timeout=timeout)
+
+    def event_info(self, *, timeout: float = 300.0) -> Any:
+        """Whole-frame event index: type flags, function ids, and perf markers.
+
+        The request message has no fields — the reply covers every event in the
+        capture, so it is the cheapest way to learn the event count and the
+        named pass boundaries (``PerfMarkerInfos``) in one round trip.
+        """
+        req = self.registry.message_class("NV.Pylon.Replay.PbEventInfoRequest")()
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_EVENT_INFO,
+                         request_proto=req, reply_fqn="NV.Pylon.Replay.PbEventInfoReply",
+                         timeout=timeout)
+
+    def resource_properties(self, handles: list[tuple[int, int]], *, timeout: float = 120.0) -> Any:
+        """Creation-time properties of each ``(accessor, misc)`` image/buffer handle.
+
+        Unlike ResourceInfo(59), which reports Nsight's private format enum, this
+        returns the recorded API descriptor (e.g. ``D3D12_RESOURCE_DESC``) with
+        the source enum NAMES in ``displayString`` — so DXGI formats resolve
+        without reversing the private enum.
+        """
+        req = self.registry.message_class("NV.Pylon.Replay.PbResourcePropertiesRequest")()
+        for accessor, misc in handles:
+            item = req.Handles.Handles.add()
+            item.Accessor = int(accessor)
+            item.Misc = int(misc)
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_RESOURCE_PROPERTIES,
+                         request_proto=req,
+                         reply_fqn="NV.Pylon.Replay.PbResourcePropertiesReply", timeout=timeout)
 
     def current_target_details(self, *, timeout: float = 30.0) -> Any:
         req = self.registry.message_class("NV.Pylon.Replay.PbCurrentTargetDetailsRequest")()

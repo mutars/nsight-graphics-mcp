@@ -9,6 +9,7 @@ session explicitly.
 from __future__ import annotations
 
 import secrets
+import struct
 import subprocess
 import threading
 import time
@@ -267,6 +268,300 @@ def call_binary_replay(
 # ---------------------------------------------------------------------------
 
 
+def _argument_value(arg: Any) -> Any:
+    """Flatten one ``NV.EventParameters.Messages.PbArgument`` to a plain value.
+
+    Scalar arguments that carry a ``displayString`` (enums such as
+    ``DXGI_FORMAT``) resolve to that name rather than the raw number — that is
+    the whole reason ResourceProperties(12) beats ResourceInfo(59) for formats.
+    """
+    for name in ("int32Value", "uint32Value", "int64Value", "uint64Value", "boolValue",
+                 "floatValue", "doubleValue", "stringValue", "handleValue", "pointerValue"):
+        if arg.HasField(name):
+            value = getattr(arg, name)
+            display = getattr(value, "displayString", "")
+            if display:
+                return display
+            return getattr(value, "value", None)
+    if arg.HasField("structureValue"):
+        return {a.name: _argument_value(a) for a in arg.structureValue.arguments}
+    if arg.HasField("arrayValue"):
+        return [_argument_value(a) for a in arg.arrayValue.values]
+    return None
+
+
+def resource_properties(handle: str, *, handles: list[tuple[int, int]] | list[list[int]],
+                        timeout_sec: float = 120.0) -> dict[str, Any]:
+    """Method 12 — recorded creation descriptor for each ``(accessor, misc)`` handle.
+
+    Returns one entry per handle with the flattened property tree; API enums
+    appear as their source names (``DXGI_FORMAT_D32_FLOAT_S8X24_UINT``).
+    """
+    sess = get_session(handle)
+    pairs = [(int(a), int(m)) for a, m in handles]
+    reply = sess.client.resource_properties(pairs, timeout=timeout_sec)
+    out = []
+    for group in reply.ObjectPropertyEnumeration.Groups:
+        out.append({
+            "accessor": int(group.Handle.Accessor),
+            "misc": int(group.Handle.Misc),
+            "properties": {p.name: _argument_value(p) for p in group.Properties},
+        })
+    return {"ok": bool(out), "session": sess.summary(), "resources": out}
+
+
+def _resource_desc_summary(properties: dict[str, Any]) -> dict[str, Any]:
+    """Pull the format/extent/sample fields out of a flattened resource desc."""
+    desc = properties.get("ResourceDesc")
+    if not isinstance(desc, dict):
+        desc = {}
+    sample = desc.get("SampleDesc")
+    return {
+        "format": desc.get("Format"),
+        "width": desc.get("Width"),
+        "height": desc.get("Height"),
+        "mip_levels": desc.get("MipLevels"),
+        "samples": sample.get("Count") if isinstance(sample, dict) else None,
+        "flags": desc.get("Flags"),
+    }
+
+
+#: ``NV.PbOutputTarget.PB_OUTPUT_TARGET_DEPTH_STENCIL``.
+OUTPUT_TARGET_DEPTH_STENCIL = 8
+
+#: ``NV.PbShaderStageType.PB_SHADER_TYPE_FRAGMENT`` — a bound pixel shader.
+SHADER_STAGE_FRAGMENT = 7
+
+#: ``NV.PbCompareOp`` values a depth-prepass consumer tests with.
+COMPARE_OP_EQUAL = 3
+COMPARE_OP_LESS_OR_EQUAL = 4
+COMPARE_OP_GREATER_OR_EQUAL = 7
+
+
+def event_pipeline_state(handle: str, event_index: int, *, timeout_sec: float = 30.0) -> dict[str, Any]:
+    """Method 33 — the render-target / depth / shader state bound at one event."""
+    sess = get_session(handle)
+    reply = sess.client.api_inspector_state(int(event_index), timeout=timeout_sec)
+    row = _summarise_pipeline_state(reply.apiInspectorState, int(event_index))
+    row["result"] = int(reply.result)
+    row["result_name"] = _result_name(reply.result)
+    return {"ok": int(reply.result) == 1, "session": sess.summary(), "state": row}
+
+
+def _summarise_pipeline_state(state: Any, event_index: int) -> dict[str, Any]:
+    """Reduce a ``PbApiInspectorState`` to the depth-prepass discriminators.
+
+    Sub-messages are bound once each: a per-event scan touches this for every
+    draw in the frame, and the dynamic protobuf backend faults once a few
+    thousand nested wrappers accumulate (same hazard as :func:`_view_summary`).
+    """
+    output = state.outputState
+    colors: list[dict[str, int]] = []
+    dsv: dict[str, int] | None = None
+    for attachment in output.attachments:
+        view = attachment.imageView
+        image = view.image
+        item = {"target": int(attachment.target), "name": attachment.name,
+                "accessor": int(image.Accessor), "misc": int(image.Misc),
+                "view_format_id": int(view.format.data)}
+        if item["target"] == OUTPUT_TARGET_DEPTH_STENCIL:
+            dsv = item
+        else:
+            colors.append(item)
+    depth = output.depthState
+    stages = sorted({int(b.id.type) for b in state.shaderState.boundShaders})
+    pipeline = state.pipelineState.pipelineHandle
+    return {
+        "event_index": event_index,
+        "rt_count": len(colors),
+        "render_targets": colors,
+        "dsv": dsv,
+        "depth_test_enable": bool(depth.depthTestEnable),
+        "depth_write_enable": bool(depth.depthWriteEnable),
+        "depth_compare_op": int(depth.compareOp),
+        "ps_bound": SHADER_STAGE_FRAGMENT in stages,
+        "shader_stages": stages,
+        "pipeline": {"accessor": int(pipeline.Accessor), "misc": int(pipeline.Misc)},
+    }
+
+
+def _pass_signature(row: dict[str, Any]) -> tuple:
+    dsv = row.get("dsv") or {}
+    return (
+        tuple((rt["accessor"], rt["misc"]) for rt in row.get("render_targets") or ()),
+        (dsv.get("accessor"), dsv.get("misc")),
+        row.get("depth_test_enable"), row.get("depth_write_enable"),
+        row.get("depth_compare_op"), row.get("ps_bound"),
+    )
+
+
+def group_passes(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse consecutive per-draw states that share a binding signature.
+
+    A "pass" here is purely observational — a maximal run of draws with the same
+    render targets, depth target, depth state and PS-bound flag. It is not the
+    API's render-pass concept, which D3D12 does not record.
+    """
+    passes: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("error"):
+            continue
+        signature = _pass_signature(row)
+        if passes and passes[-1]["_signature"] == signature:
+            passes[-1]["last_event"] = row["event_index"]
+            passes[-1]["draw_count"] += 1
+            continue
+        passes.append({
+            "_signature": signature,
+            "first_event": row["event_index"],
+            "last_event": row["event_index"],
+            "draw_count": 1,
+            "rt_count": row["rt_count"],
+            "render_targets": row["render_targets"],
+            "dsv": row["dsv"],
+            "depth_test_enable": row["depth_test_enable"],
+            "depth_write_enable": row["depth_write_enable"],
+            "depth_compare_op": row["depth_compare_op"],
+            "ps_bound": row["ps_bound"],
+        })
+    for item in passes:
+        item.pop("_signature", None)
+    return passes
+
+
+def classify_depth_prepass(passes: list[dict[str, Any]], *, min_draws: int = 16) -> dict[str, Any]:
+    """Decide whether the frame contains a depth pre-pass.
+
+    The signal is a pair, not a single pass: an early depth-writing pass with at
+    most one colour target, followed by a later pass on the SAME depth texture
+    that binds more colour targets, writes no depth, and tests with EQUAL (or a
+    non-strict compare). A lone depth-writing pass is just an ordinary opaque
+    pass and does not qualify.
+    """
+    def depth_key(item: dict[str, Any]) -> tuple | None:
+        dsv = item.get("dsv")
+        return (dsv["accessor"], dsv["misc"]) if dsv else None
+
+    pairs: list[dict[str, Any]] = []
+    for i, candidate in enumerate(passes):
+        key = depth_key(candidate)
+        if key is None or not candidate["depth_write_enable"]:
+            continue
+        if candidate["rt_count"] > 1 or candidate["draw_count"] < min_draws:
+            continue
+        for consumer in passes[i + 1:]:
+            if depth_key(consumer) != key or consumer["depth_write_enable"]:
+                continue
+            if consumer["rt_count"] <= candidate["rt_count"] or consumer["draw_count"] < min_draws:
+                continue
+            if consumer["depth_compare_op"] == COMPARE_OP_EQUAL:
+                confidence = "high"
+            elif consumer["depth_test_enable"] and consumer["depth_compare_op"] in (
+                    COMPARE_OP_LESS_OR_EQUAL, COMPARE_OP_GREATER_OR_EQUAL):
+                confidence = "medium"
+            else:
+                continue
+            pairs.append({"confidence": confidence, "prepass": candidate, "consumer": consumer})
+            break
+
+    if not pairs:
+        return {"has_depth_prepass": False, "confidence": "none", "pairs": [],
+                "reason": ("no depth-writing pass with <=1 colour target is later re-tested "
+                           "against the same depth texture by a wider colour pass")}
+    best = "high" if any(p["confidence"] == "high" for p in pairs) else "medium"
+    lead = next(p for p in pairs if p["confidence"] == best)
+    return {
+        "has_depth_prepass": True,
+        "confidence": best,
+        "pairs": pairs,
+        "reason": (
+            f"events {lead['prepass']['first_event']}-{lead['prepass']['last_event']} write depth over "
+            f"{lead['prepass']['draw_count']} draws with {lead['prepass']['rt_count']} colour target(s); "
+            f"events {lead['consumer']['first_event']}-{lead['consumer']['last_event']} then bind "
+            f"{lead['consumer']['rt_count']} colour targets on the same depth texture with depth writes "
+            f"off and compareOp={lead['consumer']['depth_compare_op']}"
+        ),
+    }
+
+
+def frame_pass_scan(handle: str, *, first_event: int = 0, last_event: int = 0,
+                    max_draws: int = 0, resolve_formats: bool = True,
+                    include_passes: bool = True, min_prepass_draws: int = 16,
+                    timeout_sec: float = 600.0) -> dict[str, Any]:
+    """Whole-frame render-pass table + depth-pre-pass verdict.
+
+    Walks the draws reported by CurrentTargetDetails(20), reads each one's bound
+    state via ApiInspectorState(33), resolves every referenced image through
+    ResourceProperties(12) for API-named formats and extents, then groups the
+    draws into passes and classifies the result.
+    """
+    sess = get_session(handle)
+    details = sess.client.current_target_details(timeout=timeout_sec)
+    # Gate on the cheap HasField BEFORE touching any repeated sub-message: the
+    # reply carries an entry per event (tens of thousands) and the dynamic
+    # protobuf backend faults once a few thousand wrappers accumulate.
+    draw_events: list[int] = []
+    for entry in details.CurrentTargetDetails:
+        if not entry.HasField("RenderTargets"):
+            continue
+        targets = entry.RenderTargets
+        if len(targets.colorAttachments) or targets.HasField("depthAttachment"):
+            draw_events.append(int(entry.EventIndex))
+    if last_event:
+        draw_events = [e for e in draw_events if first_event <= e <= last_event]
+    elif first_event:
+        draw_events = [e for e in draw_events if e >= first_event]
+    truncated = bool(max_draws) and len(draw_events) > max_draws
+    if truncated:
+        draw_events = draw_events[:max_draws]
+
+    rows: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for event_index in draw_events:
+        try:
+            state = sess.client.api_inspector_state(event_index, timeout=timeout_sec)
+        except Exception as exc:
+            errors.append({"event_index": event_index, "error": f"{type(exc).__name__}: {exc}"})
+            if len(errors) >= 8:
+                break
+            continue
+        rows.append(_summarise_pipeline_state(state.apiInspectorState, event_index))
+
+    descriptors: dict[str, dict[str, Any]] = {}
+    if resolve_formats and rows:
+        wanted = {(rt["accessor"], rt["misc"]) for row in rows for rt in row["render_targets"]}
+        wanted |= {(row["dsv"]["accessor"], row["dsv"]["misc"]) for row in rows if row["dsv"]}
+        if wanted:
+            reply = sess.client.resource_properties(sorted(wanted), timeout=timeout_sec)
+            for group in reply.ObjectPropertyEnumeration.Groups:
+                key = f"{int(group.Handle.Accessor)}:{int(group.Handle.Misc)}"
+                descriptors[key] = _resource_desc_summary(
+                    {p.name: _argument_value(p) for p in group.Properties})
+
+    def decorate(target: dict[str, Any] | None) -> dict[str, Any] | None:
+        if target is None:
+            return None
+        item = dict(target)
+        item["resource"] = descriptors.get(f"{target['accessor']}:{target['misc']}")
+        return item
+
+    passes = group_passes(rows)
+    for item in passes:
+        item["render_targets"] = [decorate(rt) for rt in item["render_targets"]]
+        item["dsv"] = decorate(item["dsv"])
+    verdict = classify_depth_prepass(passes, min_draws=min_prepass_draws)
+    return {
+        "ok": bool(rows),
+        "session": sess.summary(),
+        "draw_count": len(rows),
+        "truncated": truncated,
+        "pass_count": len(passes),
+        "passes": passes if include_passes else None,
+        "depth_prepass": verdict,
+        "errors": errors,
+    }
+
+
 def _view_summary(view: Any) -> dict[str, Any]:
     """Summarise a single PbImageView for the listing.
 
@@ -438,9 +733,21 @@ def metadata_screenshot(handle: str, *, capture_path: str, out_path: str,
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(png)
         out["screenshot_path"] = str(p)
-        if ss.HasField("extent"):
-            out["extent"] = {"width": ss.extent.width, "height": ss.extent.height}
+        out["extent"] = _png_extent(png)
     return out
+
+
+def _png_extent(png: bytes) -> dict[str, int] | None:
+    """Width/height from a PNG IHDR chunk.
+
+    ``PbMetadataScreenshot`` carries only ``pngData`` in the 2026.1 schema — it
+    has no ``extent`` field, so reading one off the message raises. The image
+    header is the only source, and it needs no image library.
+    """
+    if len(png) < 24 or png[:8] != b"\x89PNG\r\n\x1a\n" or png[12:16] != b"IHDR":
+        return None
+    width, height = struct.unpack(">II", png[16:24])
+    return {"width": int(width), "height": int(height)}
 
 
 def _resolve_attachment(entry: Any, attachment: str) -> tuple[Any | None, str]:

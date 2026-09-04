@@ -4,10 +4,17 @@ Target binary:
 `C:\Program Files\NVIDIA Corporation\Nsight Graphics 2026.1.0\host\windows-desktop-nomad-x64\ngfx-rpc.exe`
 (SHA: build 37556978, public-release)
 
-This document captures everything we know about the `ngfx-rpc.exe` custom RPC
-protocol from static analysis of the binary. It is **not** standard gRPC: the
-embedded `FileDescriptorProto` blobs carry zero `ServiceDescriptorProto`
-entries, and the binary contains no `/<service>/<method>` literal strings.
+This document captures the `ngfx-rpc.exe` custom RPC protocol. It is **not**
+standard gRPC: the embedded `FileDescriptorProto` blobs carry zero
+`ServiceDescriptorProto` entries, and the binary contains no
+`/<service>/<method>` literal strings.
+
+> **Status: the protocol is solved and in production use.** Transport framing,
+> the 24-byte message header, and the three-level routing are all confirmed
+> live; `rpc_client.py` + `frame_debugger_rpc.py` drive real captures through
+> it. There is **no** session or slot handshake — see *Routing* below. Sections
+> marked *historical* record dead ends and are kept only so they are not
+> re-walked.
 
 ## Process model
 
@@ -135,10 +142,39 @@ in `ngfx-rpc.exe`:
 | 7 | LocalDiscovery |
 
 Pylon replay has a separate namespace in `PylonUi.proto` where
-`CategoryBinaryReplay == 1`. That removes the stale "BinaryReplay=7"
-guess. The remaining live question is how `ngfx-ui` binds that Pylon
-namespace/session/slot on the transport before BinaryReplay requests are
-accepted.
+`CategoryBinaryReplay == 1`.
+
+## Routing — three levels, no session handshake (CONFIRMED LIVE)
+
+This is the piece that stalled every earlier probe. Routing is **three**
+levels, not two, and the top level lives in the *transport* header:
+
+| level | where | meaning |
+|---|---|---|
+| Feature | transport header byte 2 (`channelId`) | which `NV::TPS::Feature<N>` handles the frame |
+| Category | message header byte 20 | sub-category within that feature |
+| Method | message header byte 21 | method id from the `*Method` proto enum |
+
+`ngfx-rpc`'s reject function `sub_1409ACC50` enumerates the feature ids;
+the dispatcher `sub_1409AD590` indexes `featureTable[channelId]`. Relevant
+values: 0 = Invalid, 2 = System, 3 = FrameDebugger, **20 = PylonReplay**.
+
+So BinaryReplay traffic goes on **transport channel 20**, category 1,
+method N. Every historical probe used channel 0 → Feature 0 (Invalid) →
+the uniform `cat=0 method=0 slot=11` bounce documented below. There is no
+session id, no slot binding, and no attach handshake: routing works on the
+very first frame of a fresh connection.
+
+The second required fix, found in the same pass: message-header bytes
+`[16..20]` carry the **protobuf body length**, not a sequence number. The
+server sizes its `ArrayInputStream` from that field (`sub_140119550` reads
+it, `sub_140085040` parses that many bytes), so leaving it zero made every
+request arrive with empty/default fields even once routing was correct.
+
+Mid-frame GPU state (live resources, pixel readback) additionally requires
+the capture to be loaded with `PbLaunchRequest.online = true` **and** the
+`frameDebuggerLaunchOptions` submessage present on the wire; otherwise the
+replayer runs offline and every mid-frame resource reports `Unavailable`.
 
 ## Per-message in-memory `MessageHeader` layout — confirmed
 
@@ -226,10 +262,53 @@ The Python client in
   and receives bytes cleanly.
 * `class RpcMessage` / `class RpcMessageHeader` — decoded 24-byte header
   encoder/decoder.
-* `class RpcClient` — high-level method wrappers
-  (`handshake`, `event_details`, `api_inspector_state`,
-  `root_parameters`, `descriptor_state`). The next gap is Pylon
-  namespace/session/slot setup, not header bytes.
+* `class RpcClient` — high-level BinaryReplay wrappers, all exercised live:
+  `launch_capture`, `metadata`, `event_info`, `event_details`,
+  `object_enumeration`, `resource_properties`, `resource_info`,
+  `current_target_details`, `api_inspector_state`, `root_parameters`,
+  `descriptor_state`, `thumbnail`, `image_subresource_data`,
+  `pixel_history`, `resource_access_history`.
+
+`frame_debugger_rpc.py` keeps a connection open across MCP calls and adds
+the per-event/per-frame reductions (`event_pipeline_state`,
+`frame_pass_scan`, the export helpers).
+
+### Which method answers which question
+
+| question | method | notes |
+|---|---|---|
+| what events exist, named pass markers | `EventInfo` (14) | request has no fields; one round trip for the whole capture |
+| what API call is this event | `EventDetails` (16) | function name + decoded arguments |
+| what is bound at this event | `ApiInspectorState` (33) | colour attachments, depth attachment, depth test/write/compareOp, bound shader stages, PSO handle |
+| which draws bind targets | `CurrentTargetDetails` (20) | one entry per event; the index for the two above |
+| resource format + extent, **API-named** | `ResourceProperties` (12) | returns the recorded `D3D12_RESOURCE_DESC` with `displayString` = `DXGI_FORMAT_*`, so Nsight's private format enum never has to be reversed |
+| resource format + extent, private enum | `ResourceInfo` (59) | cheaper, but the format is an opaque Nsight id |
+| pixel readback at an event | `ImageSubresourceData` (39) | self-positions the replay; needs the online/frame-debugger launch |
+
+`ApiInspectorState` + `ResourceProperties` together answer "does this game
+have a depth pre-pass?" without Generate-C++-Capture — which is the whole
+reason this protocol was reversed. `frame_pass_scan` is that query.
+
+**Scale hazard.** A whole-frame scan is one round trip per draw (~10 ms
+each; a 3 300-draw frame takes ~50 s). More importantly the dynamically
+built protobuf descriptors fault the C backend once a few thousand nested
+sub-message wrappers accumulate across a reply, so replies with an entry
+per event (`CurrentTargetDetails`, `EventInfo`) must be filtered on a cheap
+`HasField` **before** touching any repeated sub-message field.
+
+**Read depth state as a distribution, never from one PSO.** A pass is not
+one pipeline state. Measured on GoWR `..._18_45_07`, the 720-event G-buffer
+region binds 274 distinct PSOs: 269 of them (709 events) are
+`depthWrite=0 / EQUAL`, but 5 of them (11 events) are
+`depthWrite=1 / GREATER` — the same state as the pre-pass. Sampling a single
+PSO from that region has a ~2 % chance of reporting the exact opposite of
+what the pass does, which is how one earlier analysis concluded GoWR had no
+depth-state transition. Per-event `ApiInspectorState` over the whole range,
+reduced to a histogram, is the only sound reading.
+
+Also note the compare op is `NV.PbCompareOp`, not a D3D enum: `2 = LESS`,
+`3 = EQUAL`, `5 = GREATER`, `7 = GREATER_OR_EQUAL`. Reverse-Z titles
+(GoWR, A Plague Tale) show GREATER/GREATER_OR_EQUAL, not LESS.
 
 ## ✅ MessageHeader wire format — DECODED
 
@@ -246,7 +325,9 @@ wire offset  size  type    field        in-mem offset (60-byte struct)
 [0..8]       8     u64 BE  ticket_id    +8
 [8..16]      8     u64 BE  request_id   +16    (only set when nonzero;
                                                 also sets mem[+1] = 1)
-[16..20]     4     u32 BE  seq          +24    (purpose unknown)
+[16..20]     4     u32 BE  body_length  +24    (MUST equal len(protobuf body);
+                                                named `seq` in the code for
+                                                historical reasons)
 [20]         1     u8      category     +32    (zero-extended to u32)
 [21]         1     u8      method       +36    (zero-extended to u32)
 [22]         1     u8      slot/flag    +40    (zero-extended to u32)

@@ -2211,6 +2211,65 @@ async def ngfx_rpc_resource_info(handle: str, accessor: int, misc: int = 0,
 
 
 @mcp.tool()
+async def ngfx_rpc_resource_properties(handle: str, handles: list[list[int]],
+                                       timeout_sec: float = 120.0) -> dict[str, Any]:
+    """BinaryReplay ResourceProperties(12) — the recorded creation descriptor for
+    each ``[accessor, misc]`` handle, with API enums resolved to their source
+    NAMES (e.g. ``DXGI_FORMAT_D32_FLOAT_S8X24_UINT``, ``D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL``).
+
+    Prefer this over ``ngfx_rpc_resource_info`` when the format matters: that one
+    reports Nsight's private format enum, this one reports the API's."""
+    try:
+        return frame_debugger_rpc_mod.resource_properties(
+            handle, handles=handles, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_event_pipeline_state(handle: str, event_index: int,
+                                        timeout_sec: float = 30.0) -> dict[str, Any]:
+    """BinaryReplay ApiInspectorState(33) — the state bound at one event: colour
+    target count and handles, the depth target, depth test/write/compare-op, and
+    which shader stages are bound (``ps_bound``)."""
+    try:
+        return frame_debugger_rpc_mod.event_pipeline_state(
+            handle, event_index, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_rpc_frame_pass_scan(
+    handle: str,
+    first_event: int = 0,
+    last_event: int = 0,
+    max_draws: int = 0,
+    resolve_formats: bool = True,
+    include_passes: bool = True,
+    min_prepass_draws: int = 16,
+    timeout_sec: float = 600.0,
+) -> dict[str, Any]:
+    """Whole-frame render-pass table + depth-pre-pass verdict, from the replayer.
+
+    Reads every draw's bound state (ApiInspectorState) and resolves the
+    referenced images to API-named formats/extents (ResourceProperties), groups
+    consecutive draws sharing a binding signature into passes, and reports
+    whether a depth pre-pass is present — a depth-writing pass with at most one
+    colour target whose depth texture a later, wider colour pass re-tests with
+    writes off. Answers the prepass question for captures where Generate C++
+    Capture is not viable. A full frame is a few thousand round trips: expect
+    tens of seconds. Set ``include_passes=False`` for just the verdict."""
+    try:
+        return frame_debugger_rpc_mod.frame_pass_scan(
+            handle, first_event=first_event, last_event=last_event, max_draws=max_draws,
+            resolve_formats=resolve_formats, include_passes=include_passes,
+            min_prepass_draws=min_prepass_draws, timeout_sec=timeout_sec)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
 async def ngfx_rpc_enumerate_image_subresources(handle: str, accessor: int, misc: int = 0,
                                                 timeout_sec: float = 30.0) -> dict[str, Any]:
     """BinaryReplay EnumerateImageSubresources(22) — valid subresources + extents
@@ -5547,12 +5606,15 @@ async def ngfx_find_calls_by_arg(
     kind: str | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
-    """Search recorded calls by argument substring.
+    """Search recorded calls by argument substring, via a built C++-capture index.
 
     Nsight's CLI ``--metadata-functions`` output gives function NAMES per
-    event but NO argument values — by design. To get per-call args you have
-    to run the UI's *Generate C++ Capture* and parse the emitted C++
-    sources. This tool is a thin wrapper that:
+    event but NO argument values. Generate C++ Capture is **not** the only way
+    to get them: ``ngfx_rpc_find_live_events(..., include_reply=True)`` returns
+    per-call arguments straight from the replayer, with enums resolved to API
+    names, and works on titles that crash under that activity. Prefer it.
+
+    This tool is a thin wrapper over the C++-capture route that:
 
       * looks for a sibling ``<capture>.ngfxmcp/cpp_capture/`` directory
         (the conventional drop point) and the indexed call DB inside it,
@@ -5572,14 +5634,21 @@ async def ngfx_find_calls_by_arg(
         return {
             "ok": False,
             "error": (
-                "No C++-capture index found for this capture. To enable "
-                "argument-level search, run:\n"
-                "  1. ngfx_cpp_capture_open_in_ui(capture=<path>)\n"
-                "  2. (in ngfx-ui) File → Activity → Generate C++ Capture →"
-                f" output to {sibling}\n"
-                "  3. ngfx_cpp_capture_wait_for_project(watch_dir=<that dir>)\n"
-                "  4. ngfx_cpp_capture_index_calls(project_dir=<returned project_dir>)\n"
-                "Then this tool (or ngfx_cpp_capture_query_calls) will work."
+                "No C++-capture index found for this capture.\n"
+                "PREFER THE RPC ROUTE — it needs no C++ capture and works on "
+                "titles that crash under the Generate C++ Capture activity:\n"
+                "  1. ngfx_rpc_open_capture(capture=<path>)  -> handle\n"
+                "  2. ngfx_rpc_find_live_events(handle, start_event, end_event,\n"
+                "     include_reply=True) for per-call arguments, with enums\n"
+                "     resolved to API names\n"
+                "  3. ngfx_rpc_event_pipeline_state(handle, event_index) for the\n"
+                "     bound render targets / depth target / depth state\n"
+                "  4. ngfx_rpc_close_capture_session(handle) when done\n"
+                "The C++-capture route remains available if you specifically need "
+                "the emitted C++ sources: ngfx_cpp_capture_open_in_ui -> "
+                "(in ngfx-ui) File > Activity > Generate C++ Capture, output to "
+                f"{sibling} -> ngfx_cpp_capture_wait_for_project -> "
+                "ngfx_cpp_capture_index_calls."
             ),
             "expected_index_at": str(sibling),
         }
@@ -5729,8 +5798,12 @@ async def ngfx_event_query(
 ) -> dict[str, Any]:
     """Read-only SQL query (SELECT / WITH) against the function index.
 
-    Schema: ``calls(idx INTEGER PRIMARY KEY, name TEXT, args TEXT, ret TEXT,
-    kind TEXT, line INTEGER, raw TEXT)``.
+    Schema (``events.py``): ``calls(event_index INTEGER PRIMARY KEY,
+    function_name TEXT, sequence_id INTEGER, thread_index INTEGER, kind TEXT)``.
+    There are no ``args``/``ret``/``raw`` columns — this index carries function
+    NAMES only. For per-call argument values use ``ngfx_rpc_find_live_events``
+    (live EventDetails over the replayer), and for bound pipeline state use
+    ``ngfx_rpc_event_pipeline_state``.
     """
     _, path = _resolve_capture(capture)
     db = events_mod._cache_root_for(path) / "functions.db"
