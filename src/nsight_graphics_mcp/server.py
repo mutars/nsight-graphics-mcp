@@ -53,6 +53,9 @@ from . import (
     capture_format as capture_format_mod,
 )
 from . import (
+    pipeline_decoder as pipeline_decoder_mod,
+)
+from . import (
     capture_info,
     cpp_bridge_re,
     cpp_capture,
@@ -7593,6 +7596,47 @@ async def ngfx_capture_decompress_chunk_by_id(
             "chunk": hdr.to_dict(),
             "decompressed_size": len(data),
             "preview_hex": data[:preview_bytes].hex(),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+async def ngfx_capture_pipeline_states(
+    capture: str,
+    object_ids: list[int] | None = None,
+    limit: int = 0,
+    include_failed: bool = True,
+) -> dict[str, Any]:
+    """Decode D3D12 pipeline-state **creation descriptors** straight from a
+    saved capture — no replayer, no Generate-C++-Capture project.
+
+    Reads the object-locator table named by the TOC's ``ResourceInfoChunkIds``,
+    takes every ``(class 3, kind 9)`` pipeline record, and unpacks its
+    descriptor into typed fields: ``NumRenderTargets``, ``RTVFormats``,
+    ``DSVFormat``, ``DepthStencilState`` (enable / write mask / func / stencil),
+    ``RasterizerState``, ``PrimitiveTopologyType``, ``BlendState`` and the
+    input-layout semantic names.
+
+    ``object_ids`` filters by object UID — the same id
+    ``ngfx_rpc_event_pipeline_state`` reports as ``pipeline.misc`` for a draw,
+    so a draw's pipeline can be looked up by identity.
+
+    Descriptors that do not carry the graphics field stream (compute PSOs and
+    the stream-form ``CreatePipelineState`` layout) are returned with
+    ``ok: False`` and a reason rather than a guess; pass
+    ``include_failed=False`` to drop them.
+    """
+    try:
+        _, path = _resolve_capture(capture)
+        return {
+            "ok": True,
+            **pipeline_decoder_mod.pipeline_states(
+                path,
+                object_ids=object_ids,
+                limit=limit,
+                include_failed=include_failed,
+            ),
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

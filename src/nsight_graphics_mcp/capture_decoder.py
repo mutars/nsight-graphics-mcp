@@ -600,7 +600,7 @@ def _build_event(
 # ---------------------------------------------------------------------------
 
 
-def parse_table_of_contents(path: Path) -> dict[str, Any]:
+def parse_table_of_contents(path: Path, *, prefer_tail: bool = False) -> dict[str, Any]:
     """Find and decode the capture's ``NV.PbTableOfContents`` chunk.
 
     The TOC chunk's ``kind`` is not fixed (the ID is the *value* of field 1
@@ -630,7 +630,15 @@ def parse_table_of_contents(path: Path) -> dict[str, Any]:
     # Probe every chunk in the file whose decompressed payload could be a
     # protobuf message (small/medium size, starts with a tag byte). The TOC
     # is usually well under 200 KB.
-    for h in iter_chunk_headers(path):
+    #
+    # ``prefer_tail`` reverses the probe order. The TOC is written last, so on
+    # a multi-GB capture (100k+ chunks) a head-first probe decompresses tens of
+    # thousands of unrelated small chunks before reaching it; tail-first finds
+    # it almost immediately. The chunk accepted is identical either way.
+    headers = iter_chunk_headers(path)
+    if prefer_tail:
+        headers = reversed(list(headers))
+    for h in headers:
         if h.uncompressed_size > 256 * 1024:
             continue
         try:
