@@ -56,6 +56,9 @@ from . import (
     pipeline_decoder as pipeline_decoder_mod,
 )
 from . import (
+    resource_decoder as resource_decoder_mod,
+)
+from . import (
     capture_info,
     cpp_bridge_re,
     cpp_capture,
@@ -7615,8 +7618,15 @@ async def ngfx_capture_pipeline_states(
     takes every ``(class 3, kind 9)`` pipeline record, and unpacks its
     descriptor into typed fields: ``NumRenderTargets``, ``RTVFormats``,
     ``DSVFormat``, ``DepthStencilState`` (enable / write mask / func / stencil),
-    ``RasterizerState``, ``PrimitiveTopologyType``, ``BlendState`` and the
-    input-layout semantic names.
+    ``RasterizerState``, ``PrimitiveTopologyType``, ``BlendState`` and
+    ``InputLayout`` — the full ``D3D12_INPUT_ELEMENT_DESC`` array
+    (``SemanticName``, ``SemanticIndex``, ``Format`` + ``FormatId``,
+    ``InputSlot``, ``AlignedByteOffset``, ``InputSlotClass``,
+    ``InstanceDataStepRate``). ``InputLayout`` is absent when no input-layout
+    record decoded — a mesh pipeline has none — and ``input_layout_note`` then
+    says so; a present but empty layout reports ``NumElements: 0`` instead.
+    ``InputLayoutSemantics`` stays as the ordered semantic names, one per
+    element.
 
     ``object_ids`` filters by object UID — the same id
     ``ngfx_rpc_event_pipeline_state`` reports as ``pipeline.misc`` for a draw,
@@ -7640,6 +7650,105 @@ async def ngfx_capture_pipeline_states(
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+async def ngfx_capture_buffer_data(
+    capture: str,
+    resource_uid: int,
+    offset: int = 0,
+    size: int = 0,
+    as_of_event: int | None = None,
+    max_inline_bytes: int = 4096,
+    out_path: str | None = None,
+) -> dict[str, Any]:
+    """Read the **bytes of a D3D12 buffer** straight from a saved capture — no
+    replayer, no Generate-C++-Capture project.
+
+    Follows the same object-locator table ``ngfx_capture_pipeline_states`` uses,
+    but the *auxiliary* half of the record, which indexes the resource's
+    contents as ``(offset, size, chunk id)`` regions whose chunk payload is the
+    region's bytes verbatim. ``resource_uid`` is the UID
+    ``ngfx_capture_objects`` / ``ngfx_object_query`` report.
+
+    ``size`` 0 reads to the end of the buffer. The reply carries the packed
+    ``D3D12_RESOURCE_DESC`` (``Width``, ``Alignment``, ``Flags``, …), the
+    ``regions`` the answer was assembled from, ``stored_bytes``, and
+    ``data_hex`` capped at ``max_inline_bytes``; pass ``out_path`` to write the
+    whole range to a file as well.
+
+    Answers are self-validating. A region is used only when
+    ``end == offset + size`` and its chunk's decompressed length equals that
+    size; a resource whose contents table does not frame cleanly, a UID that is
+    a texture rather than a buffer, and a range the capture does not fully hold
+    all come back ``ok: False`` with a reason — the last one listing its
+    ``gaps`` — and **no bytes**, because a zero-filled hole is
+    indistinguishable from a buffer that really is zero. Measured on Assassin's
+    Creed Black Flag: 1288 of 7114 buffers have no stored contents at all.
+
+    ``as_of_event`` is rejected. The contents table is a tiling, not a
+    timeline — measured across all 7114 buffer records, no two regions cover one
+    byte — so the container holds exactly one revision, the state the replayer
+    starts the captured frame from. For a mid-frame revision use
+    ``ngfx_resource_revision_at_event`` against a live replayer session.
+    """
+    try:
+        _, path = _resolve_capture(capture)
+        return resource_decoder_mod.buffer_data(
+            path,
+            resource_uid,
+            offset=offset,
+            size=size,
+            as_of_event=as_of_event,
+            max_inline_bytes=max_inline_bytes,
+            out_path=Path(out_path) if out_path else None,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@mcp.tool()
+async def ngfx_capture_descriptor_heap(
+    capture: str,
+    heap_uid: int,
+    index: int | None = None,
+    include_null: bool = False,
+    limit: int = 256,
+) -> dict[str, Any]:
+    """Resolve what a **D3D12 descriptor heap's slots name**, straight from a
+    saved capture — no replayer, no Generate-C++-Capture project.
+
+    ``heap_uid`` is the UID ``ngfx_capture_objects`` / ``ngfx_object_query``
+    report for the heap. Pass ``index`` for a single slot — the descriptor a
+    ``SetGraphicsRootDescriptorTable`` offset points at — or omit it to list the
+    live ones.
+
+    Each descriptor comes back typed: ``kind`` (CBV / SRV / UAV / SAMPLER / RTV
+    / DSV / NULL), the ``resource_uid`` it views — which
+    ``ngfx_capture_buffer_data`` then reads — plus ``Format``,
+    ``ViewDimension``, ``Shader4ComponentMapping``, a buffer view's
+    ``FirstElement`` / ``NumElements`` / ``StructureByteStride``, a texture
+    view's ``MostDetailedMip`` / ``MipLevels``, and the raw ``view_hex``.
+
+    Records are **variable-length** — a view desc is as long as the ``d3d12.h``
+    union its ``ViewDimension`` selects — so a slot index is only as trustworthy
+    as the walk that reached it. The walk is accepted only when it consumes
+    exactly the declared descriptor count *and* ends on the aux blob's last
+    byte; a heap that fails that closure returns ``ok: False`` rather than a
+    plausible-looking slot.
+
+    Note a **CBV names no resource**: ``CreateConstantBufferView`` takes only a
+    ``BufferLocation`` and ``SizeInBytes``, so ``resource_uid`` is 0 and the
+    bytes behind it are not reachable offline — the container holds no
+    GPU-virtual-address map.
+    """
+    try:
+        _, path = _resolve_capture(capture)
+        return resource_decoder_mod.descriptor_heap(
+            path, heap_uid, index=index, include_null=include_null, limit=limit,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 @mcp.tool()

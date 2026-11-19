@@ -47,6 +47,26 @@ render-target block only when tag 15 is followed by eight plausible
 A descriptor failing those checks is reported with ``ok: False`` and its size,
 never guessed at.
 
+Pointer-valued fields
+---------------------
+
+Fields that are pointers in ``d3d12.h`` cannot be written verbatim, so the
+packing replaces each with a 4-byte **reference word** whose top byte names the
+reference kind — ``0xFB`` for a byte blob, ``0xFA`` for an array of structures.
+A blob reference is followed by a ``u64`` byte length and then the bytes inline
+(a null blob is the reference word and a zero length). An array reference is
+followed by the elements inline, preceded by a count only when there is more
+than one — the low byte of the reference word discriminates (measured on
+Assassin's Creed Black Flag: ``0x02`` empty, ``0x04`` exactly one element,
+``0x08`` a one-byte count then the elements).
+
+``InputLayout`` (tag 12) is decoded through that shape: each
+``D3D12_INPUT_ELEMENT_DESC`` is a blob reference holding the NUL-terminated
+``SemanticName`` followed by six packed ``u32`` fields. Rather than trust the
+discriminator, :func:`_input_layout_at` walks candidate count widths and keeps
+the walk whose element count equals the ``NumElements`` that closes the record —
+a mis-framed walk lands on a different integer and is rejected.
+
 Ground truth
 ------------
 
@@ -181,11 +201,22 @@ DXGI_FORMAT = {
     51: "R8G8_SNORM", 52: "R8G8_SINT", 53: "R16_TYPELESS", 54: "R16_FLOAT", 55: "D16_UNORM",
     56: "R16_UNORM", 57: "R16_UINT", 58: "R16_SNORM", 59: "R16_SINT", 60: "R8_TYPELESS",
     61: "R8_UNORM", 62: "R8_UINT", 63: "R8_SNORM", 64: "R8_SINT", 65: "A8_UNORM",
-    67: "R9G9B9E5_SHAREDEXP", 70: "BC1_TYPELESS", 71: "BC1_UNORM", 72: "BC1_UNORM_SRGB",
-    83: "BC5_UNORM", 87: "B8G8R8A8_UNORM", 88: "B8G8R8X8_UNORM", 91: "B8G8R8A8_UNORM_SRGB",
-    93: "B8G8R8X8_UNORM_SRGB", 95: "BC6H_TYPELESS", 96: "BC6H_UF16", 98: "BC7_TYPELESS",
-    99: "BC7_UNORM", 100: "BC7_UNORM_SRGB",
+    66: "R1_UNORM", 67: "R9G9B9E5_SHAREDEXP", 68: "R8G8_B8G8_UNORM", 69: "G8R8_G8B8_UNORM",
+    70: "BC1_TYPELESS", 71: "BC1_UNORM", 72: "BC1_UNORM_SRGB", 73: "BC2_TYPELESS",
+    74: "BC2_UNORM", 75: "BC2_UNORM_SRGB", 76: "BC3_TYPELESS", 77: "BC3_UNORM",
+    78: "BC3_UNORM_SRGB", 79: "BC4_TYPELESS", 80: "BC4_UNORM", 81: "BC4_SNORM",
+    82: "BC5_TYPELESS", 83: "BC5_UNORM", 84: "BC5_SNORM", 85: "B5G6R5_UNORM",
+    86: "B5G5R5A1_UNORM", 87: "B8G8R8A8_UNORM", 88: "B8G8R8X8_UNORM",
+    89: "R10G10B10_XR_BIAS_A2_UNORM", 90: "B8G8R8A8_TYPELESS", 91: "B8G8R8A8_UNORM_SRGB",
+    92: "B8G8R8X8_TYPELESS", 93: "B8G8R8X8_UNORM_SRGB", 94: "BC6H_TYPELESS", 95: "BC6H_UF16",
+    96: "BC6H_SF16", 97: "BC7_TYPELESS", 98: "BC7_UNORM", 99: "BC7_UNORM_SRGB", 100: "AYUV",
+    101: "Y410", 102: "Y416", 103: "NV12", 104: "P010", 105: "P016", 106: "420_OPAQUE",
+    107: "YUY2", 108: "Y210", 109: "Y216", 110: "NV11", 111: "AI44", 112: "IA44", 113: "P8",
+    114: "A8P8", 115: "B4G4R4A4_UNORM", 130: "P208", 131: "V208", 132: "V408",
+    189: "SAMPLER_FEEDBACK_MIN_MIP_OPAQUE", 190: "SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE",
 }
+
+INPUT_CLASSIFICATION = {0: "PER_VERTEX_DATA", 1: "PER_INSTANCE_DATA"}
 
 BLEND = {
     1: "ZERO", 2: "ONE", 3: "SRC_COLOR", 4: "INV_SRC_COLOR", 5: "SRC_ALPHA",
@@ -234,6 +265,21 @@ RASTERIZER_SIZE = 32
 DEPTH_STENCIL_SIZE = 44
 RT_BLEND_SIZE = 31
 BLEND_DESC_SIZE = 2 + 8 * RT_BLEND_SIZE   # 250
+
+# Reference words standing in for the two pointer kinds (see module docstring).
+BLOB_REF = 0xFB000000          # u32 word, then u64 byte length, then the bytes
+ARRAY_REF_KIND = 0xFA          # top byte of the word introducing an inline array
+BLOB_REF_HEADER = 4 + 8
+# SemanticIndex, Format, InputSlot, AlignedByteOffset, InputSlotClass,
+# InstanceDataStepRate -- the D3D12_INPUT_ELEMENT_DESC tail after SemanticName.
+INPUT_ELEMENT_FIELDS = struct.Struct("<6I")
+# D3D12 allows 32 input elements and 32 input slots; a longer or wider walk is a
+# mis-frame, not a layout.
+MAX_INPUT_ELEMENTS = 32
+MAX_INPUT_SLOTS = 32
+MAX_SEMANTIC_INDEX = 32
+MAX_SEMANTIC_NAME = 64
+APPEND_ALIGNED_ELEMENT = 0xFFFFFFFF
 
 # The only formats D3D12 accepts as a DSVFormat, plus UNKNOWN. Used to validate
 # the render-target trailer, so it must stay exactly this set.
@@ -584,6 +630,12 @@ def _decode_flat(blob: bytes) -> dict[str, Any] | None:
     topo = _u32(blob, count_offset - 4) if count_offset >= 4 else None
     if topo in TOPOLOGY_TYPE:
         out["PrimitiveTopologyType"] = TOPOLOGY_TYPE[topo]
+    # InputLayout is the field the located render-target block was shifted by, so
+    # it is accepted only when its walk closes exactly on IBStripCutValue and
+    # PrimitiveTopologyType -- the two u32s D3D orders between the two.
+    layout = _input_layout_at(blob, after_ds)
+    if layout is not None and layout.pop("_end") + 8 == count_offset:
+        out["InputLayout"] = layout
     return out
 
 
@@ -676,8 +728,140 @@ def _decode_blend(blob: bytes, start: int, entries: int = 8) -> dict[str, Any] |
     }
 
 
+def _blob_ref_at(blob: bytes, off: int) -> tuple[bytes, int] | None:
+    """``(bytes, end)`` for a serialised pointer-to-bytes at ``off``."""
+    if off + BLOB_REF_HEADER > len(blob) or _u32(blob, off) != BLOB_REF:
+        return None
+    length = struct.unpack_from("<Q", blob, off + 4)[0]
+    end = off + BLOB_REF_HEADER + length
+    if length > len(blob) or end > len(blob):
+        return None
+    return blob[off + BLOB_REF_HEADER:end], end
+
+
+def _input_element_at(blob: bytes, off: int) -> tuple[dict[str, Any], int] | None:
+    """One packed ``D3D12_INPUT_ELEMENT_DESC``, or ``None`` if ``off`` is not one."""
+    name_ref = _blob_ref_at(blob, off)
+    if name_ref is None:
+        return None
+    raw, end = name_ref
+    if not 2 <= len(raw) <= MAX_SEMANTIC_NAME or raw[-1] != 0:
+        return None
+    name = raw[:-1]
+    if not all(0x30 <= c <= 0x39 or 0x41 <= c <= 0x5A or 0x61 <= c <= 0x7A or c == 0x5F
+               for c in name):
+        return None
+    if end + INPUT_ELEMENT_FIELDS.size > len(blob):
+        return None
+    index, fmt, slot, byte_offset, cls, step = INPUT_ELEMENT_FIELDS.unpack_from(blob, end)
+    if fmt not in DXGI_FORMAT or fmt == 0:
+        return None
+    if index > MAX_SEMANTIC_INDEX or slot >= MAX_INPUT_SLOTS or cls > 1:
+        return None
+    # D3D12 rejects a non-zero step rate on a per-vertex element outright, so it
+    # is a free frame check rather than a taste call.
+    if cls == 0 and step != 0:
+        return None
+    if byte_offset != APPEND_ALIGNED_ELEMENT and byte_offset > 0xFFFF:
+        return None
+    return {
+        "SemanticName": name.decode("ascii"),
+        "SemanticIndex": index,
+        "Format": DXGI_FORMAT[fmt],
+        "FormatId": fmt,
+        "InputSlot": slot,
+        "AlignedByteOffset": byte_offset,
+        "InputSlotClass": INPUT_CLASSIFICATION[cls],
+        "InstanceDataStepRate": step,
+    }, end + INPUT_ELEMENT_FIELDS.size
+
+
+def _input_layout_at(blob: bytes, off: int) -> dict[str, Any] | None:
+    """The packed ``D3D12_INPUT_LAYOUT_DESC`` whose payload begins at ``off``.
+
+    ``pInputElementDescs`` becomes an array reference word, then a count of
+    unknown width, then the elements inline; ``NumElements`` closes the record.
+    The count width is *not* taken on trust -- each candidate width is walked and
+    kept only when the elements consumed agree with both the count that preceded
+    them and the ``NumElements`` that follows, so a mis-framed walk lands on a
+    disagreeing integer and is rejected instead of reported.
+    """
+    if off + 8 > len(blob) or blob[off + 3] != ARRAY_REF_KIND:
+        return None
+    for width in (0, 1, 2, 4):
+        start = off + 4 + width
+        elements: list[dict[str, Any]] = []
+        p = start
+        while len(elements) < MAX_INPUT_ELEMENTS:
+            step = _input_element_at(blob, p)
+            if step is None:
+                break
+            element, p = step
+            elements.append(element)
+        if p + 4 > len(blob) or _u32(blob, p) != len(elements):
+            continue
+        if width and (not elements
+                      or int.from_bytes(blob[off + 4:start], "little") != len(elements)):
+            continue
+        return {
+            "NumElements": len(elements),
+            "Elements": elements,
+            "_end": p + 4,
+        }
+    return None
+
+
+def _find_input_layout(blob: bytes) -> dict[str, Any] | None:
+    """The tagged ``InputLayout`` record, preferring the anchored tag site.
+
+    ``AlignedByteOffset`` 12 is itself the integer 12, so an input layout with a
+    12-byte-in element manufactures a second tag-12 site *inside* its own element
+    array (measured on Black Flag: every POSITION/COLOR/TEXCOORD layout has one).
+    D3D orders IBStripCutValue right after InputLayout, so the site whose record
+    runs into tag 13 is taken first; the reference-word and count checks in
+    :func:`_input_layout_at` reject the impostor either way.
+    """
+    def anchored(b: bytes, o: int) -> dict[str, Any] | None:
+        candidate = _input_layout_at(b, o)
+        if candidate is None or candidate["_end"] + 4 > len(b):
+            return None
+        return candidate if _u32(b, candidate["_end"]) == TAG_IB_STRIP_CUT else None
+
+    layout = _scan_tag(blob, TAG_INPUT_LAYOUT, anchored)
+    if layout is None:
+        layout = _scan_tag(blob, TAG_INPUT_LAYOUT, _input_layout_at)
+    if layout is not None:
+        layout.pop("_end", None)
+    return layout
+
+
+def _publish_input_layout(out: dict[str, Any], blob: bytes) -> None:
+    """Attach ``InputLayoutSemantics`` for whatever ``InputLayout`` was recovered.
+
+    The legacy field is the ordered semantic names, derived from the decode when
+    there is one. It reported *deduplicated* names before this decoder existed,
+    so a layout with ``TEXCOORD0`` and ``TEXCOORD1`` now lists ``TEXCOORD``
+    twice.
+    """
+    layout = out.get("InputLayout")
+    if layout is not None:
+        out["InputLayoutSemantics"] = [e["SemanticName"] for e in layout["Elements"]]
+        return
+    out["InputLayoutSemantics"] = _input_semantics(blob, 0, len(blob))
+    out["input_layout_note"] = (
+        "no INPUT_LAYOUT record decoded -- absent on a mesh pipeline, otherwise not "
+        "located; InputLayoutSemantics is an ASCII scan of the whole descriptor, "
+        "carries no per-element fields and deduplicates repeated names")
+
+
 def _input_semantics(blob: bytes, start: int, end: int) -> list[str]:
-    """ASCII semantic names inlined in the input-layout region, in order."""
+    """ASCII semantic names inlined in the input-layout region, in order.
+
+    Fallback for a descriptor whose input layout does not decode structurally --
+    it cannot see ``SemanticIndex``, so ``TEXCOORD0``/``TEXCOORD1`` collapse to
+    one ``TEXCOORD``. Callers flag it as such rather than passing it off as a
+    decode.
+    """
     names: list[str] = []
     cur = bytearray()
     for b in blob[start:end]:
@@ -742,7 +926,7 @@ def decode_pipeline_desc(blob: bytes) -> dict[str, Any]:
         if flat is not None:
             out["PipelineType"] = "Graphics"
             out.update(flat)
-            out["InputLayoutSemantics"] = _input_semantics(blob, 0, len(blob))
+            _publish_input_layout(out, blob)
             return out
         if kind == "Compute":
             out["classified_by"] = "type_code"
@@ -802,7 +986,10 @@ def decode_pipeline_desc(blob: bytes) -> dict[str, Any]:
     if blend is None:
         out["blend_note"] = "packed blend desc not found or failed validation"
 
-    out["InputLayoutSemantics"] = _input_semantics(blob, 0, len(blob))
+    layout = _find_input_layout(blob)
+    if layout is not None:
+        out["InputLayout"] = layout
+    _publish_input_layout(out, blob)
     return out
 
 
