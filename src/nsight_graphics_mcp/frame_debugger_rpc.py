@@ -276,17 +276,37 @@ def _argument_value(arg: Any) -> Any:
     the whole reason ResourceProperties(12) beats ResourceInfo(59) for formats.
     """
     for name in ("int32Value", "uint32Value", "int64Value", "uint64Value", "boolValue",
-                 "floatValue", "doubleValue", "stringValue", "handleValue", "pointerValue"):
+                 "floatValue", "doubleValue", "stringValue"):
         if arg.HasField(name):
             value = getattr(arg, name)
             display = getattr(value, "displayString", "")
             if display:
                 return display
             return getattr(value, "value", None)
+    if arg.HasField("handleValue"):
+        # An object or a GPU address: the replayer resolves an address to its resource and offset.
+        hv = arg.handleValue
+        out: dict[str, Any] = {"handle": hv.handle}
+        if hv.HasField("objectLink"):
+            out["object"] = [int(hv.objectLink.Accessor), int(hv.objectLink.Misc)]
+        if hv.gpuAddress:
+            out["gpu_address"] = int(hv.gpuAddress)
+            out["offset"] = int(hv.offset)
+        return out
+    if arg.HasField("pointerValue"):
+        pv = arg.pointerValue
+        if pv.HasField("deferenced"):
+            return _argument_value(pv.deferenced)
+        return {"pointer": int(pv.address)}
+    if arg.HasField("bytesValue"):
+        return {"bytes": len(arg.bytesValue.value)}
     if arg.HasField("structureValue"):
         return {a.name: _argument_value(a) for a in arg.structureValue.arguments}
     if arg.HasField("arrayValue"):
-        return [_argument_value(a) for a in arg.arrayValue.values]
+        items = [_argument_value(a) for a in arg.arrayValue.arguments]
+        if arg.arrayValue.numElidedElements:
+            items.append({"elided": int(arg.arrayValue.numElidedElements)})
+        return items
     return None
 
 

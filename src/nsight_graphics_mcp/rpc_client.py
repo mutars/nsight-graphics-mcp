@@ -614,7 +614,12 @@ class RpcClient:
     METHOD_ENUMERATE_IMAGE_SUBRESOURCES = 22
     METHOD_THUMBNAIL = 24
     METHOD_API_INSPECTOR_STATE = 33
+    METHOD_BUFFER_SIZE = 35
+    METHOD_BUFFER_DATA = 37
     METHOD_IMAGE_SUBRESOURCE_DATA = 39
+    METHOD_SHADER_ENUMERATION = 45
+    METHOD_SHADER_BYTECODE = 90
+    METHOD_BULK_BUFFER_DATA = 100
     METHOD_METADATA_SCREENSHOT = 43
     METHOD_RESOURCE_ACCESS_HISTORY = 53
     METHOD_RESOURCE_INFO = 59
@@ -913,6 +918,74 @@ class RpcClient:
             reply_fqn="NV.Pylon.Replay.PbResourceInfoReply",
             timeout=timeout,
         )
+
+    def bulk_buffer_data(
+        self,
+        requests: list[tuple[int, int, int, int, int]],
+        *,
+        timeout: float = 120.0,
+    ) -> list[tuple[int, bytes]]:
+        """BulkBufferData(100): bytes of buffer ranges as they stand at an event.
+
+        Each request is ``(accessor, misc, event_index, offset, size)``; each answer ``(result, data)``.
+        The replay state at the event includes the frame's CPU memory updates and earlier GPU work.
+        """
+        req = self.registry.message_class("NV.Pylon.Replay.PbBulkBufferDataRequest")()
+        for accessor, misc, event_index, offset, size in requests:
+            r = req.Requests.add()
+            r.object.Accessor, r.object.Misc = int(accessor), int(misc)
+            r.eventIndex = int(event_index)
+            r.region.offset, r.region.size = int(offset), int(size)
+        reply = self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_BULK_BUFFER_DATA, request_proto=req,
+                          reply_fqn="NV.Pylon.Replay.PbBulkBufferDataReply", timeout=timeout)
+        return [(int(r.result), bytes(r.data)) for r in reply.Replies]
+
+    def shader_enumeration(self, *, timeout: float = 120.0) -> Any:
+        """ShaderEnumeration(45): every pipeline stage — stage id, pipeline handle, shader group, stage type."""
+        req = self.registry.message_class("NV.Pylon.Replay.PbShaderEnumerationRequest")()
+        return self.call(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_SHADER_ENUMERATION, request_proto=req,
+                         reply_fqn="NV.Pylon.Replay.PbShaderEnumerationReply", timeout=timeout)
+
+    def shader_bytecode(self, group_id: int, *, timeout: float = 60.0) -> tuple[int, bytes]:
+        """ShaderBytecode(90): the container bytes of one shader group, and the result code.
+
+        The schema declares ``PbShaderBytecodeData.Bytecode`` a string, but the replayer sends raw DXBC/DXIL bytes,
+        which protobuf's UTF-8 check rejects; the reply is read off the wire instead
+        (Result = field 1 varint, ShaderBytecode = field 2 message, its Bytecode = field 1 bytes).
+        """
+        req = self.registry.message_class("NV.Pylon.Replay.PbShaderBytecodeRequest")()
+        req.ShaderGroupId.id = int(group_id)
+        reply = self.call_raw(category=CATEGORY_BINARY_REPLAY, method=self.METHOD_SHADER_BYTECODE,
+                              body=req.SerializeToString(), timeout=timeout)
+        def varint(buf: bytes, pos: int) -> tuple[int, int]:
+            value, used = proto_descriptors._read_varint(buf, pos)
+            if used == 0:
+                raise ValueError("malformed varint in ShaderBytecode reply")
+            return value, pos + used
+
+        def fields(buf: bytes):
+            pos = 0
+            while pos < len(buf):
+                key, pos = varint(buf, pos)
+                if key & 7 == 0:
+                    value, pos = varint(buf, pos)
+                    yield key >> 3, value
+                elif key & 7 == 2:
+                    n, pos = varint(buf, pos)
+                    yield key >> 3, buf[pos:pos + n]
+                    pos += n
+                else:
+                    return
+
+        result, data = -1, b""
+        for field, value in fields(reply.body if reply is not None else b""):
+            if field == 1 and isinstance(value, int):
+                result = value
+            elif field == 2 and isinstance(value, bytes):
+                for inner_field, inner in fields(value):
+                    if inner_field == 1 and isinstance(inner, bytes):
+                        data = inner
+        return result, data
 
     def image_subresource_data(
         self,
