@@ -32,6 +32,7 @@ from .cli import result_to_dict, run_async
 _D3D_CPP_CAPTURE_SERIALIZER_REMOVED = (
     "Serializing apps to C++ capture using D3D11 or D3D12 is no longer supported"
 )
+_REPLAY_NEVER_ENTERED_FRAME_DEBUGGER = "Preparing to enter frame debugger mode... Failed"
 
 
 def classify_generate_cpp_capture_output(
@@ -61,10 +62,38 @@ def classify_generate_cpp_capture_output(
                 "streams into a C++ Capture project."
             ),
             "recommended_mcp_path": [
+                "Run the activity from an older install that still serializes D3D12 "
+                "(ngfx_cpp_capture_pick_install; ngfx_cpp_capture_against_replay does it by itself).",
                 "Use Graphics Capture Activity captures as the canonical artifact.",
                 "Use frame-debugger/RPC/event/resource-revision tools for shader triage.",
                 "Use replay screenshots and pixel/resource history instead of generated C++ replay editing.",
             ],
+        }
+    if _REPLAY_NEVER_ENTERED_FRAME_DEBUGGER in combined:
+        return {
+            "ok": False,
+            "status": "replay_never_entered_frame_debugger_mode",
+            "retryable": False,
+            "returncode": returncode,
+            "message": _REPLAY_NEVER_ENTERED_FRAME_DEBUGGER,
+            "impact": (
+                "The replay loads and loops, but the activity's capture never starts (no 'Preparing for capture' "
+                "after 'Capturing frame 1...'), so no project is written. Seen 2026-12-06 with Nsight 2025.3's "
+                "activity on Nsight 2026.1 replays of Resonance, Control Resonant, Alan Wake 2 and one of two "
+                "A Plague Tale: Requiem captures (the other, recorded 11 s apart, exports). Unchanged by the loop "
+                "count, a seconds trigger instead of a frame trigger, --no-ngx-replay, "
+                "--force-disable-dx12-agility, NV_GRAPHICS_CAPTURE_REPORT_UNKNOWN_OBJECTS=0, or Nsight 2026.1's "
+                "own activity. Nsight prints no reason."
+            ),
+        }
+    if "Please specify how to trigger the capture" in combined:
+        return {
+            "ok": False,
+            "status": "capture_trigger_not_supported",
+            "retryable": True,
+            "returncode": returncode,
+            "message": "This Nsight build's Generate C++ Capture takes only --wait-hotkey or --wait-seconds "
+                       "(Nsight 2022.7 has no --wait-frames).",
         }
     if "No such output directory:" in combined:
         return {
@@ -91,6 +120,32 @@ def find_solution(dir_or_file: Path) -> Path | None:
     return sorted(slns, key=lambda p: len(p.parts))[0]
 
 
+# Every Generate-C++-Capture project holds its ``.ngfx-cppcap``; Nsight 2022.7 and later write a CMake project
+# (``CMakeLists.txt``) with no ``.sln``, so the solution alone does not find them.
+PROJECT_MARKERS = ("*.ngfx-cppcap", "*.sln")
+
+
+def find_project_file(dir_or_file: Path) -> Path | None:
+    """The newest ``.ngfx-cppcap`` or ``.sln`` of a Generate-C++-Capture output dir, or the file itself."""
+    p = Path(dir_or_file)
+    if p.is_file():
+        return p if p.suffix.lower() in (".ngfx-cppcap", ".sln") else None
+    if not p.is_dir():
+        return None
+    marks = [m for pattern in PROJECT_MARKERS for m in p.rglob(pattern)]
+    return max(marks, key=lambda m: m.stat().st_mtime) if marks else None
+
+
+def find_project(dir_or_file: Path) -> Path | None:
+    """The folder of a Generate-C++-Capture project, found by its ``.ngfx-cppcap`` or ``.sln``."""
+    marker = find_project_file(dir_or_file)
+    return marker.parent if marker else None
+
+
+def _tree_size(folder: Path) -> int:
+    return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
+
+
 def list_exes(build_dir: Path) -> list[Path]:
     return sorted(build_dir.rglob("*.exe"), key=lambda p: p.stat().st_mtime, reverse=True)
 
@@ -102,12 +157,13 @@ async def wait_for_project(
     poll_interval_sec: float = 1.5,
     stable_for_sec: float = 3.0,
 ) -> dict[str, Any]:
-    """Poll a directory until a Generate-C++-Capture project appears."""
+    """Poll a directory until a Generate-C++-Capture project appears (its ``.ngfx-cppcap`` or ``.sln``), then
+    until the project folder's size holds still."""
     root = watch_dir
     root.mkdir(parents=True, exist_ok=True)
 
     def _snapshot() -> dict[Path, float]:
-        return {p: p.stat().st_mtime for p in root.rglob("*.sln")}
+        return {p: p.stat().st_mtime for pattern in PROJECT_MARKERS for p in root.rglob(pattern)}
 
     baseline = _snapshot()
     loop = asyncio.get_event_loop()
@@ -120,9 +176,10 @@ async def wait_for_project(
             last_size = -1
             stable_since: float | None = None
             stable_deadline = loop.time() + 60.0
+            solution = find_solution(target.parent)
             while loop.time() < stable_deadline:
                 try:
-                    size = target.stat().st_size
+                    size = _tree_size(target.parent)
                 except OSError:
                     size = -1
                 now = loop.time()
@@ -133,14 +190,16 @@ async def wait_for_project(
                     return {
                         "ok": True,
                         "project_dir": str(target.parent),
-                        "solution": str(target),
+                        "project_file": str(target),
+                        "solution": str(solution) if solution else None,
                         "size_bytes": size,
                     }
                 await asyncio.sleep(poll_interval_sec)
             return {
                 "ok": True,
                 "project_dir": str(target.parent),
-                "solution": str(target),
+                "project_file": str(target),
+                "solution": str(solution) if solution else None,
                 "note": "size never fully stabilised, returning anyway",
             }
         await asyncio.sleep(poll_interval_sec)
@@ -335,6 +394,7 @@ async def validate_cpp_capture_export(
 
     project_dir = project_dir.resolve()
     sln = find_solution(project_dir)
+    project_file = find_project_file(project_dir)
     inventory = _inventory_project(project_dir) if project_dir.is_dir() else {}
     checks: list[dict[str, Any]] = [
         {
@@ -343,9 +403,15 @@ async def validate_cpp_capture_export(
             "value": str(project_dir),
         },
         {
+            "name": "project_file_exists",
+            "ok": project_file is not None,
+            "value": str(project_file) if project_file else None,
+        },
+        {
             "name": "solution_exists",
             "ok": sln is not None,
             "value": str(sln) if sln else None,
+            "severity": "warning",
         },
         {
             "name": "source_files_present",
@@ -438,6 +504,7 @@ async def validate_cpp_capture_export(
     return {
         "ok": not hard_failures,
         "project_dir": str(project_dir),
+        "project_file": str(project_file) if project_file else None,
         "solution": str(sln) if sln else None,
         "inventory": inventory,
         "checks": checks,
@@ -540,7 +607,19 @@ D3D_CPP_CAPTURE_DEPRECATION_MESSAGE = (
 # Mapping is keyed by the major.minor prefix of the install directory.
 # Add more entries as new versions ship.
 D3D_CPP_CAPTURE_STATUS_BY_VERSION: dict[str, dict[str, Any]] = {
+    "2022.7": {
+        "d3d_works": True,
+        "vulkan_works": None,
+        "notes": "D3D12 export observed: C++ Captures of live D3D12 games (AC Black Flag, Control) "
+                 "carry 'Generated with NVIDIA Nsight Graphics 2022.7.0.0'.",
+    },
     "2024": {"d3d_works": True, "vulkan_works": True, "notes": "fully supported"},
+    "2025.3": {
+        "d3d_works": True,
+        "vulkan_works": None,
+        "notes": "D3D12 export observed: a C++ Capture of a live D3D12 game (A Plague Tale: Requiem) "
+                 "carries 'Generated with NVIDIA Nsight Graphics 2025.3.0.0'.",
+    },
     "2025.4": {"d3d_works": True, "vulkan_works": True, "notes": "fully supported"},
     "2025.5": {
         "d3d_works": True,
@@ -559,7 +638,9 @@ D3D_CPP_CAPTURE_STATUS_BY_VERSION: dict[str, dict[str, Any]] = {
             "D3D11/D3D12 C++ Capture export was removed; activity errors out "
             "with 'Serializing apps to C++ capture using D3D11 or D3D12 is no "
             "longer supported'. Vulkan still works but is now deprecation-"
-            "warned."
+            "warned. Also observed on the replay-attach route (2026-12-06): "
+            "ngfx-replay replays a D3D12 Graphics Capture, then the serializer "
+            "refuses at 'Initializing files' with the same message."
         ),
     },
     "2026.2": {
@@ -642,7 +723,7 @@ def saved_capture_route_probe(
     help_text = ""
     cpp_capture_options: list[str] = []
     try:
-        result = subprocess.run(  # noqa: S603
+        result = subprocess.run(
             [str(ngfx_exe), "--help"], capture_output=True, text=True, timeout=30, check=False
         )
         help_text = result.stdout or ""
@@ -662,7 +743,7 @@ def saved_capture_route_probe(
                 if line.startswith("  ") and not line.startswith("    "):
                     break
                 activities.append(s)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {
             "ok": False,
             "error": f"ngfx.exe --help failed: {type(exc).__name__}: {exc}",
@@ -685,7 +766,7 @@ def saved_capture_route_probe(
 
     # Look for saved-capture-specific flag in --help-all (best-effort).
     try:
-        ha = subprocess.run(  # noqa: S603
+        ha = subprocess.run(
             [str(ngfx_exe), "--help-all"],
             capture_output=True, text=True, timeout=30, check=False,
         )
@@ -702,7 +783,7 @@ def saved_capture_route_probe(
                 if line.endswith("activity options:"):
                     break
                 cpp_capture_options.append(line.rstrip())
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
     has_saved_capture_flag = any(
@@ -935,7 +1016,7 @@ def capture_replayer_compatibility(
 
     try:
         toc = cd.parse_table_of_contents(capture)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return {"ok": False, "error": f"failed to read capture TOC: {exc}"}
     md = toc.get("metadata") or {}
     cap_version: str | None = md.get("nsight_version") or None
@@ -1124,6 +1205,7 @@ async def recapture_with_picked_install_run(
     until the process exits + ``wait_for_output_extra_sec`` has elapsed.
     """
     import asyncio
+
     from . import capture_decoder as cd
 
     capture = Path(capture).resolve()
@@ -1432,6 +1514,30 @@ def pick_cpp_capture_capable_install(
     }
 
 
+def cpp_capture_activity_install(
+    api: str,
+    default_install_root: Path | None,
+    install_roots: list[Path],
+) -> dict[str, Any]:
+    """The install whose Generate C++ Capture activity serializes a capture of ``api``.
+
+    The default install when it still serializes that API (or its status is unknown); otherwise the newest install
+    that does (:func:`pick_cpp_capture_capable_install`). The replay-attach route keeps replaying with the capture's
+    own install: Nsight 2025.3's activity records Nsight 2026.1's ``ngfx-replay.exe`` and writes the D3D12 project
+    that 2026.1's own activity refuses (seen 2026-12-06 on a Control D3D12 Graphics Capture).
+    Returns ``{"install_root": str | None, "reason": str}``; ``None`` when no install serializes ``api``.
+    """
+    if default_install_root is not None:
+        status = _version_status_from_install_root(Path(default_install_root))
+        works = status.get("d3d_works") if api.lower().startswith("d3d") else status.get("vulkan_works")
+        if works is not False:
+            return {"install_root": str(default_install_root),
+                    "reason": f"the default install {status.get('version')} serializes {api}"}
+    pick = pick_cpp_capture_capable_install(install_roots, api_hint=api)
+    recommended = pick.get("recommended")
+    return {"install_root": recommended["install_root"] if recommended else None, "reason": pick["rationale"]}
+
+
 async def saved_capture_ui_automation_attempt(
     capture: Path,
     output_dir: Path,
@@ -1620,7 +1726,7 @@ def bundle_saved_capture_artifacts(
         if project_dir and project_dir.is_dir():
             sln = find_solution(project_dir)
             db = project_dir / ".ngfxmcp_cpp_calls.db"
-            for p in [sln, db]:
+            for p in dict.fromkeys([sln, find_project_file(project_dir), db]):
                 if p and p.is_file():
                     arc = f"project/{p.relative_to(project_dir).as_posix()}"
                     zf.write(p, arc)
@@ -1688,7 +1794,7 @@ async def saved_capture_headless_attempt(
     requested = backends or ["pylon_private_activity_manager", "direct_frame_debugger_rpc", "ui_automation"]
     attempts: list[dict[str, Any]] = []
 
-    existing = find_solution(watch_dir)
+    existing = find_project_file(watch_dir)
     if existing is not None:
         validation = await validate_cpp_capture_export(
             existing.parent,

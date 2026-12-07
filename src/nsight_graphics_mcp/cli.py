@@ -23,14 +23,26 @@ import shlex
 import subprocess
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Sequence
 
 from .config import Settings, get_settings
 
-
 ArgValue = str | int | float | Path
+
+# Set for every Nsight process the runners below start. Legacy activities (Generate C++ Capture, Frame Debugger) on
+# D3D12 / Vulkan otherwise open a modal "Next-generation Graphics Capture Tools Available" box that blocks a headless
+# run until someone presses OK; Nsight's own text names this variable as the way to quiet it. A caller's extra_env
+# overrides it.
+NSIGHT_QUIET_ENV = {"NSIGHT_SUGGEST_GRAPHICS_CAPTURE": "0"}
+
+
+def nsight_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment for a Nsight process: this one's, the quieting variables, then the caller's additions."""
+    import os
+
+    return {**os.environ, **NSIGHT_QUIET_ENV, **(extra_env or {})}
 
 
 @dataclass
@@ -108,16 +120,11 @@ def run(
     """Run a Nsight CLI to completion."""
     s = settings or get_settings()
     t0 = time.monotonic()
-    env = None
-    if extra_env:
-        import os
-
-        env = {**os.environ, **extra_env}
+    env = nsight_env(extra_env)
     try:
         proc = subprocess.run(
             list(argv),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
             cwd=str(cwd) if cwd else None,
             timeout=timeout if timeout is not None else s.cli_timeout_sec,
             text=True,
@@ -219,11 +226,7 @@ def start_background(
     extra_env: dict[str, str] | None = None,
 ) -> BackgroundProcess:
     """Spawn a Nsight CLI in the background and pump stdio into buffers."""
-    import os
-
-    env = None
-    if extra_env:
-        env = {**os.environ, **extra_env}
+    env = nsight_env(extra_env)
     proc = subprocess.Popen(
         list(argv),
         stdout=subprocess.PIPE,

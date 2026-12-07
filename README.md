@@ -176,7 +176,8 @@ requests are accepted.
 | `ngfx_pixel_history` | Call `MethodPixelHistoryRequest` (`70`) for an image handle + pixel coordinate, or preview the exact protobuf body. |
 | `ngfx_resource_access_history` | Call `MethodResourceAccessHistoryRequest` (`53`) for an API data handle, or preview the request body. |
 | `ngfx_resource_revision_at_event` | Derive the resource revision at an event from access history, optionally reusing a persistent RPC session and fetching resource info or image subresource data. |
-| `ngfx_rpc_open_capture_session` / `ngfx_rpc_capture_session_status` / `ngfx_rpc_close_capture_session` | Keep a private frame-debugger RPC connection open across MCP calls. |
+| `ngfx_rpc_open_capture` | Start `ngfx-rpc.exe`, load a capture (online + frame-debugger mode by default) and return a session handle. The open checks the load: a launch that lists no event returns `ok: false` with the reason and shuts the server down (see `docs/RPC_PROTOCOL.md`, "A launch can answer `result: true` with nothing loaded"). |
+| `ngfx_rpc_open_capture_session` / `ngfx_rpc_capture_session_status` / `ngfx_rpc_close_capture_session` | Keep a private frame-debugger RPC connection open across MCP calls. With `launch_capture`, the same load check applies; close the session after a failed open. |
 | `ngfx_rpc_call_binary_replay` | Call an arbitrary BinaryReplay method on a persistent frame-debugger RPC session. |
 
 **Caveat (live-round-trip work in progress).** ngfx-rpc's TCP server is
@@ -277,7 +278,7 @@ this route is worth attempting on the current install.
 | `ngfx_cpp_capture_pick_install` | Pick the newest installed Nsight whose Generate C++ Capture can run against this capture. |
 | `ngfx_cpp_capture_compatibility_check` | Check whether a saved capture is replayable by a given install. |
 | `ngfx_cpp_capture_route_probe` | Probe the installed Nsight to decide which saved-capture → C++ route to try. |
-| `ngfx_cpp_capture_against_replay` | Run *Generate C++ Capture* against `ngfx-replay.exe` replaying a saved capture. |
+| `ngfx_cpp_capture_against_replay` | Run *Generate C++ Capture* against `ngfx-replay.exe` replaying a saved capture. The replay stays on the configured install; the activity runs on the newest install that still serializes the capture's API (read from its table of contents), or on `activity_install_root`. On 2026.1 captures of D3D12 this means 2025.3's activity recording 2026.1's replayer, which works where 2026.1's own activity refuses. `loop_count` (default 300) must outlast the activity's attach; the activity ends the replay once it has captured. |
 | `ngfx_cpp_capture_recapture_plan` | Emit the `ngfx-capture.exe` command that re-captures the original application. |
 | `ngfx_capture_recapture_with_install` | Re-run the captured application via the picked install's `ngfx-capture.exe`. |
 | `ngfx_cpp_capture_full_autonomy` | One-shot autonomous chain for saved-capture → C++ project → validation + indexing. |
@@ -968,6 +969,29 @@ auto-invalidate it.
   not fully replicable headless. Use `ngfx_open_in_ui` for those.
 - System-wide layer install (`global_install=True`) requires running the
   MCP host elevated.
+- Legacy activities (Generate C++ Capture, Frame Debugger) on D3D12 /
+  Vulkan open a modal "Next-generation Graphics Capture Tools Available"
+  box that blocks a headless run until someone presses OK. Every Nsight
+  process the MCP starts gets `NSIGHT_SUGGEST_GRAPHICS_CAPTURE=0`, the
+  variable Nsight's own text names to quiet it (`cli.nsight_env`; a tool's
+  `extra_env` can override it). Set it yourself when you launch Nsight
+  outside the MCP.
+- Nsight Graphics 2026.1 no longer serializes D3D11 / D3D12 to a C++
+  Capture, on the live-app and the replay-attach routes alike ("Serializing
+  apps to C++ capture using D3D11 or D3D12 is no longer supported").
+  `ngfx_cpp_capture_pick_install` picks an older install that still does,
+  and `ngfx_cpp_capture_against_replay` uses it for the activity by itself.
+- On the replay-attach route some captures never reach the capture: the
+  replay loads and loops, then ends with "Preparing to enter frame debugger
+  mode... Failed" (`cpp_capture_classification.status`
+  `replay_never_entered_frame_debugger_mode`). Seen with Nsight 2025.3's
+  activity on 2026.1 replays of Resonance, Control Resonant, Alan Wake 2 and
+  one of two A Plague Tale: Requiem captures; no replay option, trigger or
+  activity version tried changed it, and Nsight prints no reason.
+- C++ Capture projects from Nsight 2022.7 on are CMake projects with a
+  `.ngfx-cppcap` and no `.sln`. The project tools find a project by either
+  file (`cpp_capture.find_project`); `ngfx_cpp_capture_build` still drives
+  MSBuild on a `.sln` and cannot build a CMake project yet.
 - The DirectX Shader Compiler (`dxc.exe`) is not always shipped with
   Nsight Graphics; install it separately if `ngfx_dxc_compile` reports it
   missing.

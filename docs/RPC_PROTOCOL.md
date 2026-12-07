@@ -310,6 +310,33 @@ Also note the compare op is `NV.PbCompareOp`, not a D3D enum: `2 = LESS`,
 `3 = EQUAL`, `5 = GREATER`, `7 = GREATER_OR_EQUAL`. Reverse-Z titles
 (GoWR, A Plague Tale) show GREATER/GREATER_OR_EQUAL, not LESS.
 
+**A launch can answer `result: true` with nothing loaded.** Seen on Nsight
+2026.1.0 with one The Last of Us Part I capture (4.3 GB), four times in a row:
+`Launch` (1) replies `result: true` after ~33 s, the first request after it
+(`EventDetails` or `EventInfo`) lists no event, and the next request ends
+`ngfx-rpc.exe` with an access violation (`0xC0000005`). Under cdb: during the
+launch a handled null read at `ngfx_rpc+0xf6632` on a worker thread; at the next
+request an unhandled fault in `MSVCP140!_Mtx_lock` on address `0xb00`, a mutex
+inside an object that does not exist. Another capture recorded 39 s later in the
+same game session loads 163,827 events with no fault, and both files' tables of
+contents decode. `frame_debugger_rpc.open_session` therefore asks for the first
+event after every launch: no event (or `result: false`) makes the open
+`ok: false` with the reason, and `start_and_open` then shuts its server down.
+
+**Descriptor addresses are the recorded frame's; buffer addresses are the
+replay's.** `DescriptorState` (63) returns a CBV's `gpuva` as the game recorded
+it, while `ResourceProperties` (12) returns each buffer's `VirtualAddress` where
+the replay put it. On some titles they agree; on others (Control, Resonance,
+A Plague Tale Requiem, The Last of Us Part I, Alan Wake 2, all Nsight 2026.1.0
+Graphics Captures) the replay moved most buffers, so a CBV's address falls
+outside every replay buffer. The replayer's own `resource` handle + offset field
+for such a view is not stable: two fresh sessions on one capture gave a
+different buffer or offset for 273 of 395 views. Launching with the replayer
+option `--enable-dx12-recreate-at-gpuva` left every buffer address unchanged.
+So resolve a CBV to buffer + offset from its address only when the address lies
+inside the buffer the handle names, and treat the rest as unresolved; no stable
+mapping from a recorded address to a replay buffer has been found yet.
+
 ## ✅ MessageHeader wire format — DECODED
 
 **Update 2026-05-19:** the previous "raw 60-byte struct dump" hypothesis

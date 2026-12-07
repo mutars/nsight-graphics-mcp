@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import image_export, proto_descriptors, rpc_client
+from .cli import nsight_env
 
 
 def _new_handle() -> str:
@@ -127,11 +128,28 @@ def open_session(
                 timeout=max(timeout_sec, 180.0),
             )
             session.launch_reply = rpc_client.protobuf_to_dict(reply)
+            session.last_error = _failed_load(client, session.launch_reply, timeout_sec)
     except Exception as exc:
         session.last_error = f"{type(exc).__name__}: {exc}"
     with _lock:
         _sessions[handle] = session
     return {"ok": session.last_error is None, "session": session.summary(), "launch_reply": session.launch_reply}
+
+
+def _failed_load(client: rpc_client.RpcClient, launch_reply: dict[str, Any], timeout_sec: float) -> str | None:
+    """Why a launch that returned left no capture loaded, or None when the capture's first event is there.
+
+    Nsight 2026.1's replayer can answer a launch with ``result: true`` and load no event: the first request after it
+    lists nothing, and the next request faults the replayer with an access violation (a null object's mutex), so the
+    caller only sees a reset connection. Asking for the first event names the failed load while the replayer still
+    answers.
+    """
+    if launch_reply.get("result") is False:
+        return "the replayer refused the launch (result: false)"
+    if not list(client.event_details(0, timeout=max(timeout_sec, 60.0)).EventDetails):
+        return ("the replayer answered the launch with result: true but lists no events: the load failed inside the "
+                "replayer, and its next request would end it")
+    return None
 
 
 def start_and_open(
@@ -151,14 +169,16 @@ def start_and_open(
     and (optionally) load ``capture_path`` in readback-ready mode.
 
     The spawned server is owned by the returned session and is terminated by
-    :func:`close_session`.
+    :func:`close_session`. When the open fails (``ok: false``, a refused or
+    empty load among the reasons) the session is closed here and the server
+    terminated, so a failed open never leaves a replayer running.
     """
     argv = [str(rpc_exe), "--transport", transport]
     if no_crash_reporting:
         argv.append("--no-crash-reporting")
     if extra_args:
         argv += list(extra_args)
-    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=nsight_env())
     try:
         port = rpc_client.find_listening_port(proc.pid, timeout=port_wait_sec)
     except Exception as exc:
@@ -177,6 +197,10 @@ def start_and_open(
             sess.proc = proc
             sess.server_pid = proc.pid
             result["session"] = sess.summary()
+        if not result.get("ok"):
+            result["error"] = result["session"].get("last_error")
+            close_session(handle)
+            result["server_terminated"] = True
     else:
         _kill_proc(proc)
     result["server_pid"] = proc.pid

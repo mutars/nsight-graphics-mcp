@@ -53,12 +53,6 @@ from . import (
     capture_format as capture_format_mod,
 )
 from . import (
-    pipeline_decoder as pipeline_decoder_mod,
-)
-from . import (
-    resource_decoder as resource_decoder_mod,
-)
-from . import (
     capture_info,
     cpp_bridge_re,
     cpp_capture,
@@ -84,13 +78,10 @@ from . import (
     doctor as doctor_mod,
 )
 from . import (
-    events as events_mod,
-)
-from . import (
     etw_capture as etw_capture_mod,
 )
 from . import (
-    pe_patch_planner as pe_patch_planner_mod,
+    events as events_mod,
 )
 from . import (
     eye_issue as eye_issue_mod,
@@ -105,10 +96,19 @@ from . import (
     objects as objects_mod,
 )
 from . import (
+    pe_patch_planner as pe_patch_planner_mod,
+)
+from . import (
+    pipeline_decoder as pipeline_decoder_mod,
+)
+from . import (
     project as project_mod,
 )
 from . import (
     redist as redist_mod,
+)
+from . import (
+    resource_decoder as resource_decoder_mod,
 )
 from . import (
     shader_debug as shader_debug_mod,
@@ -134,6 +134,7 @@ from .cli import (
 from .config import (
     NGFX_INSTALL_ROOT_ENV,
     TOOL_DEFINITIONS,
+    Settings,
     discover_install_roots,
     discover_sdk_versions,
     get_settings,
@@ -1215,19 +1216,24 @@ async def ngfx_cpp_capture_launched(
     no_timeout: bool = False,
     verbose: bool = False,
     background: bool = False,
+    install_root: str | None = None,
 ) -> dict[str, Any]:
     """Run ``ngfx --activity 'Generate C++ Capture' ...``.
 
-    Generates a self-contained C++ project (.sln + sources) that reproduces
-    the captured frame — useful for sharing a repro case or for compiling /
-    iterating against the API stream.
+    Generates a self-contained C++ project (sources plus a ``.ngfx-cppcap``;
+    CMake-based from Nsight 2022.7 on, ``.sln`` in older builds) that
+    reproduces the captured frame — useful for sharing a repro case or for
+    compiling / iterating against the API stream.
 
     Wait triggers (one of): ``wait_frames`` / ``wait_seconds`` / ``wait_hotkey``.
+    ``install_root`` runs the activity from another installed Nsight (for
+    example one that still serializes D3D12; see
+    ``ngfx_cpp_capture_pick_install``) instead of the configured one.
     """
     waits = sum(1 for f in (wait_frames is not None, wait_seconds is not None, wait_hotkey) if f)
     if waits > 1:
         return {"ok": False, "error": "at most one of wait_frames / wait_seconds / wait_hotkey may be set"}
-    s = get_settings()
+    s = Settings(install_root=Path(install_root)) if install_root else get_settings()
     flags = _activity_flags(
         wait_frames=wait_frames,
         wait_seconds=wait_seconds,
@@ -2000,7 +2006,12 @@ async def ngfx_rpc_open_capture_session(
     launch_capture: bool = False,
     timeout_sec: float = 30.0,
 ) -> dict[str, Any]:
-    """Open a persistent frame-debugger RPC session and optionally launch a capture."""
+    """Open a persistent frame-debugger RPC session and optionally launch a capture.
+
+    With ``launch_capture`` the open checks the load: a launch the replayer
+    refuses, or one that lists no event, returns ``ok: false`` with the reason
+    in the session's ``last_error``. Close the session after a failed open.
+    """
     ok, conn_info = _resolve_rpc_endpoint(host, port, pid, pipename, timeout_sec)
     if not ok:
         return conn_info
@@ -2143,6 +2154,11 @@ async def ngfx_rpc_open_capture(
 ) -> dict[str, Any]:
     """One-shot: start ``ngfx-rpc.exe``, connect, and load ``capture`` — returns a
     session ``handle`` for the other ``ngfx_rpc_*`` extraction/export tools.
+
+    The open checks the load: a launch the replayer refuses, or one that lists
+    no event (Nsight 2026.1 can answer ``result: true`` with nothing loaded and
+    then fault at the next request), returns ``ok: false`` with ``error`` and
+    shuts the spawned server down.
 
     Loads in ``online`` + ``frame_debugger`` mode by default, which is REQUIRED
     for mid-frame resource pixel readback (``ngfx_rpc_export_render_target`` /
@@ -3743,7 +3759,7 @@ async def ngfx_cpp_capture_against_replay(
     no_block_on_incompatibility: bool = True,
     enable_dx12_application_specific_driver_state: bool = True,
     present_hidden: bool = True,
-    loop_count: int = 1,
+    loop_count: int = 300,
     replay_extra_args: list[str] | None = None,
     no_timeout: bool = True,
     verbose: bool = False,
@@ -3751,10 +3767,10 @@ async def ngfx_cpp_capture_against_replay(
     auto_index: bool = True,
     index_psos: bool = True,
     force_index: bool = False,
+    activity_install_root: str | None = None,
 ) -> dict[str, Any]:
     """Run ``Generate C++ Capture`` against ``ngfx-replay.exe`` replaying a
-    saved capture — the saved-capture → C++ project autonomy path that
-    works in Nsight 2026.1.0.
+    saved capture — the saved-capture → C++ project autonomy path.
 
     Background: the original "open saved capture → File menu →
     Generate C++ Capture" path is gone in 2026.1.0 (the UI menu strings
@@ -3764,8 +3780,23 @@ async def ngfx_cpp_capture_against_replay(
     ``ngfx_gputrace_capture_replay`` trick: replay the saved capture via
     ``ngfx-replay.exe`` and attach the activity to that process.
 
+    The replay runs on the configured install (the one that reads the
+    capture). The activity runs on ``activity_install_root``, or, when that
+    is omitted, on the newest install that still serializes the capture's
+    API: Nsight 2026.1 refuses D3D11/D3D12 ("Serializing apps to C++
+    capture using D3D11 or D3D12 is no longer supported"), while Nsight
+    2025.3's activity records 2026.1's replayer and writes the D3D12
+    project (verified 2026-12-06 on a 2.2 GB Control capture: 278 files,
+    7.8 GB, every draw of the frame plus the replayer's reset work).
+
     By default it waits 1 frame, then captures, then exits — adjust
-    ``wait_frames`` / ``wait_seconds`` / ``wait_hotkey`` as needed.
+    ``wait_frames`` / ``wait_seconds`` / ``wait_hotkey`` as needed. The
+    activity ends the replayer once it has captured, so ``loop_count`` only
+    has to outlast the attach (``ngfx-replay -n`` has no "forever"). A
+    capture that loads fast exits before the attach with a few loops: a
+    Resonance capture (5 s to load) played 3 loops and ended with "Replay
+    completed successfully / Preparing to enter frame debugger mode...
+    Failed". Hence the default of 300.
 
     When ``auto_index`` is true (default) the emitted C++ project is fed
     straight into ``cpp_capture_parser.index_cpp_project`` and
@@ -3778,6 +3809,17 @@ async def ngfx_cpp_capture_against_replay(
     replay = s.require_tool("ngfx_replay")
     out = output_dir or str(events_mod._cache_root_for(path) / "cpp_capture_replay")
     Path(out).mkdir(parents=True, exist_ok=True)
+
+    activity_choice: dict[str, Any] = {"install_root": activity_install_root, "reason": "given by the caller"}
+    if activity_install_root is None:
+        toc = capture_decoder_mod.parse_table_of_contents(path, prefer_tail=True)
+        api = str((toc.get("metadata") or {}).get("primary_api") or "D3D12")
+        activity_choice = cpp_capture.cpp_capture_activity_install(
+            api, s.install_root, [Path(r) for r in discover_install_roots()]
+        )
+        activity_choice["capture_api"] = api
+        if activity_choice["install_root"] is None:
+            return {"ok": False, "error": activity_choice["reason"], "activity_install": activity_choice}
 
     replay_args: list[str] = []
     if no_block_on_incompatibility:
@@ -3804,25 +3846,29 @@ async def ngfx_cpp_capture_against_replay(
         no_timeout=no_timeout,
         verbose=verbose,
         background=background,
+        install_root=activity_choice["install_root"],
     )
-    if background or not auto_index:
+    launched["activity_install"] = activity_choice
+    launched["replay_install_root"] = str(s.install_root)
+    if background:
         return launched
-
-    # Foreground path: wait for the project and validate it.
     project_dir = Path(out)
-    project = cpp_capture.find_solution(project_dir)
+    project = cpp_capture.find_project(project_dir)
+    launched["project_path"] = str(project) if project else None
+    if not auto_index:
+        return launched
     if project is None:
         return {
             "ok": False,
             "error": (
-                "C++ Capture activity ran but no .sln was produced under "
-                f"{project_dir}; inspect launched.stdout / launched.stderr."
+                "C++ Capture activity ran but no project (.ngfx-cppcap or .sln) was produced under "
+                f"{project_dir}; inspect launched.stdout_tail and launched.cpp_capture_classification."
             ),
             "launched": launched,
         }
 
     validation = await cpp_capture.validate_cpp_capture_export(
-        project.parent,
+        project,
         capture=path,
         index_calls=True,
         index_psos=index_psos,
@@ -6256,15 +6302,17 @@ async def ngfx_cpp_capture_dump(
                 "error": "output_dir was not supplied, so the generated project could not be located automatically",
             }
             return result
-        sln = cpp_capture.find_solution(Path(output_dir))
-        if sln is None:
+        marker = cpp_capture.find_project_file(Path(output_dir))
+        if marker is None:
             result["project"] = {
                 "ok": False,
-                "error": f"no .sln found under output_dir after Generate C++ Capture: {output_dir}",
+                "error": f"no project (.ngfx-cppcap or .sln) found under output_dir after Generate C++ Capture: {output_dir}",
             }
             return result
-        result["project"] = {"ok": True, "project_dir": str(sln.parent), "solution": str(sln)}
-        project_dir = sln.parent
+        sln = cpp_capture.find_solution(marker.parent)
+        result["project"] = {"ok": True, "project_dir": str(marker.parent), "project_file": str(marker),
+                             "solution": str(sln) if sln else None}
+        project_dir = marker.parent
 
     if index_calls:
         idx = cpp_capture_parser.index_cpp_project(project_dir)
@@ -7380,7 +7428,7 @@ async def ngfx_shader_disassembly_summary(
             "reflection": reflection,
         }
     try:
-        result = subprocess.run(  # noqa: S603 - trusted dxc path resolution
+        result = subprocess.run(
             [dxc, "-dumpbin", str(blob)],
             capture_output=True,
             text=True,
